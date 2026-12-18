@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox_core::event::SchedSwitch;
+use blackbox_core::event::{SchedSwitch, RUNQ_UNKNOWN};
 use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRecord};
 use blackbox_core::oom;
 use blackbox_core::psi;
@@ -107,6 +107,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         events: mut ringbuf,
         mut lifecycle,
         drops,
+        runq,
     } = match load_and_attach(&object, &filter_pids) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -116,7 +117,18 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             return;
         }
     };
-    lock_runtime(&runtime).set_bpf_status(true, None);
+    {
+        let mut rt = lock_runtime(&runtime);
+        rt.set_bpf_status(true, None);
+        rt.set_runq_measured(runq);
+    }
+    if !runq {
+        eprintln!(
+            "blackboxd: run-queue latency not measured ({} predates it, or the wakeup \
+             tracepoints are unavailable); delays cover preempted tasks only",
+            object.display()
+        );
+    }
     if drops.is_none() {
         eprintln!(
             "blackboxd: {} has no DROPS map (older build); kernel-side drops will read 0",
@@ -179,6 +191,9 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         while batch.len() < MAX_BATCH {
             let Some(item) = ringbuf.next() else { break };
             match SchedSwitch::from_bytes(&item) {
+                // Without run-queue tracking those 4 bytes are undefined
+                // padding from an older object, not a measurement.
+                Some(event) if !runq => batch.push(event.with_runq(RUNQ_UNKNOWN)),
                 Some(event) => batch.push(event),
                 None => {
                     malformed += 1;

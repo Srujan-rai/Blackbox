@@ -40,6 +40,7 @@ pub struct Runtime {
     host_snapshot: HostSnapshot,
     bpf_attached: bool,
     bpf_error: Option<String>,
+    runq_measured: bool,
 }
 
 /// Everything a dump needs, copied out of the runtime under its lock.
@@ -62,6 +63,7 @@ pub struct Capture {
     host: HostSnapshot,
     generated_unix_ns: u64,
     clock_offset_ns: i64,
+    runq_measured: bool,
 }
 
 impl Capture {
@@ -102,7 +104,7 @@ impl Capture {
             lifecycle_dropped_kernel: self.lifecycle_kernel_drops,
         };
 
-        Dump::new(
+        let mut dump = Dump::new(
             self.trigger,
             start_mono,
             end_mono,
@@ -115,7 +117,9 @@ impl Capture {
             // Eviction means a configured cap let events fall out of the
             // window, which is exactly what `truncated` promises to report.
             self.events_evicted > 0,
-        )
+        );
+        dump.runq_measured = self.runq_measured;
+        dump
     }
 }
 
@@ -163,6 +167,7 @@ impl Runtime {
             host_snapshot,
             bpf_attached: false,
             bpf_error: None,
+            runq_measured: false,
         }
     }
 
@@ -224,6 +229,15 @@ impl Runtime {
         self.bpf_error = error;
     }
 
+    /// Record whether the attached object measures run-queue latency.
+    pub fn set_runq_measured(&mut self, measured: bool) {
+        self.runq_measured = measured;
+    }
+
+    pub fn runq_measured(&self) -> bool {
+        self.runq_measured
+    }
+
     pub fn bpf_attached(&self) -> bool {
         self.bpf_attached
     }
@@ -281,6 +295,7 @@ impl Runtime {
             host,
             generated_unix_ns,
             clock_offset_ns,
+            runq_measured: self.runq_measured,
         }
     }
 
@@ -793,6 +808,21 @@ mod tests {
         let fired = rt.observe_oom(8).expect("three kills");
         assert_eq!(fired.delta, 3);
         assert!(fired.describe().contains("3 times"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dumps_carry_whether_runq_latency_was_measured() {
+        let dir = scratch("runq-flag");
+        let mut rt = runtime_in(&dir, None);
+        rt.history_mut()
+            .push(SchedSwitch::new(1_000, 0, 1, 2, 0, b"a", b"b").with_runq(4_000));
+        let off = rt.build_dump("manual", None);
+        assert!(!off.runq_measured, "off until the collector says otherwise");
+        rt.set_runq_measured(true);
+        let on = rt.build_dump("manual", None);
+        assert!(on.runq_measured);
+        assert_eq!(on.events[0].runq_ns, 4_000);
         let _ = fs::remove_dir_all(&dir);
     }
 

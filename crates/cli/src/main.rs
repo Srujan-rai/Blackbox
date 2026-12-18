@@ -216,6 +216,11 @@ fn print_status(info: StatusInfo) {
     // it under the ring buffer counters would hide exactly that.
     if info.bpf_attached {
         println!("bpf collection    attached");
+        if info.runq_measured {
+            println!("  runq latency    measured (wakeup and preemption to switch-in)");
+        } else {
+            println!("  runq latency    not measured (older BPF object or no wakeup tracepoints)");
+        }
         if info.filter_pids.is_empty() {
             println!("  scope           machine-wide (no pid filter)");
         } else {
