@@ -18,6 +18,11 @@ pub struct Loaded {
     /// Kernel-side drop counters, or `None` for an object built before the
     /// `DROPS` map existed (it still loads; drops then read 0).
     pub drops: Option<PerCpuArray<MapData, u64>>,
+    /// True when the object measures run-queue latency and both wakeup
+    /// tracepoints attached. When false, the `runq_ns` bytes of each record
+    /// are not to be trusted (an older object leaves them as undefined
+    /// padding) and the collector zeroes them.
+    pub runq: bool,
 }
 
 /// Slots in the BPF `DROPS` per-CPU array; mirrors the BPF crate.
@@ -78,6 +83,10 @@ pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
     // records into the trace.
     configure_filter(&mut ebpf, filter_pids)?;
     configure_fork_layout(&mut ebpf);
+    let has_runq_map = ebpf.map("RUNQ").is_some();
+    if has_runq_map {
+        configure_wakeup_layout(&mut ebpf);
+    }
 
     attach_required(&mut ebpf, "sched_switch", "sched", "sched_switch")?;
     for event in [
@@ -89,6 +98,19 @@ pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
             eprintln!("blackboxd: lifecycle tracepoint {event} not available: {err:#}");
         }
     }
+    // Run-queue latency needs both wakeup paths: without sched_wakeup_new a
+    // freshly forked task's first wait would go unmeasured, and with only
+    // part of the picture the numbers would look complete without being so.
+    let runq = has_runq_map
+        && ["sched_wakeup", "sched_wakeup_new"].iter().all(|event| {
+            match attach_required(&mut ebpf, event, "sched", event) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("blackboxd: {event} not available, run-queue latency off: {err:#}");
+                    false
+                }
+            }
+        });
 
     let events_map = ebpf
         .take_map("EVENTS")
@@ -116,6 +138,7 @@ pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
         events: ringbuf,
         lifecycle,
         drops,
+        runq,
     })
 }
 
@@ -164,6 +187,25 @@ fn configure_fork_layout(ebpf: &mut Ebpf) {
     let result = Array::<&mut MapData, u32>::try_from(map).and_then(|mut a| a.set(0, offset, 0));
     if let Err(err) = result {
         eprintln!("blackboxd: cannot configure the fork layout: {err}");
+    }
+}
+
+/// Tell the wakeup programs where `pid` lives in the `sched_wakeup` record.
+///
+/// Same reasoning and failure posture as [`configure_fork_layout`]: a wrong
+/// offset reads the wrong bytes as a pid, so take it from tracefs, and fall
+/// back to the BPF default when it cannot be read.
+fn configure_wakeup_layout(ebpf: &mut Ebpf) {
+    let Some(offset) = tracefs::read_field_offset("sched", "sched_wakeup", "pid") else {
+        eprintln!("blackboxd: cannot read sched_wakeup's format; assuming the classic layout");
+        return;
+    };
+    let Some(map) = ebpf.map_mut("WAKEUP_LAYOUT") else {
+        return;
+    };
+    let result = Array::<&mut MapData, u32>::try_from(map).and_then(|mut a| a.set(0, offset, 0));
+    if let Err(err) = result {
+        eprintln!("blackboxd: cannot configure the wakeup layout: {err}");
     }
 }
 

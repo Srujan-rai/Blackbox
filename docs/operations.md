@@ -53,6 +53,11 @@ happened in the burst. Disable it with `oom = { enabled = false }` under
 `[pressure]`. The first reading after startup only establishes a baseline, so a
 kill that happened before the daemon started is deliberately not reported.
 
+The run-queue latency trigger (`[latency]`, off by default) dumps when the p99
+wait for a CPU stays at or over `p99_ms`; the dump's reason is `runq_latency`.
+See [configuration.md](configuration.md#triggers) for how it samples and when
+it cannot fire.
+
 Dumps land in `dump.dir`. With `timestamped_names = true` the filename carries a
 millisecond timestamp, so several dumps in the same second do not overwrite each
 other. `keep_last = N` prunes to the newest N dumps.
@@ -68,8 +73,10 @@ blackbox report incident.json --perfetto > incident.perfetto.json
 
 The report's `process lifecycle` section lists fork/exec/exit events observed in
 the window (most recent first), with the executed path for `exec` events. Dumps
-of schema 2 include the `lifecycle` array; dumps written by an older build
-(schema 1) load fine and simply have no lifecycle events. With
+of schema 2 and later include the `lifecycle` array; dumps written by an older
+build (schema 1) load fine and simply have no lifecycle events. Schema 3 adds
+`runq_ns` per event and the top-level `runq_measured`; schema 1 and 2 dumps
+load with run-queue latency reported as not measured. With
 `[bpf].filter_pids` set, the daemon only records lifecycle events whose subject
 is in the list (a fork matches on parent *or* child), and `blackbox status`
 prints `scope N pid(s)` so a filtered daemon cannot be mistaken for a
@@ -88,7 +95,7 @@ Lifecycle events appear there as instant markers on each process's track.
 | No lifecycle events in a dump | Expected when the window contains no forks/execs/exits; the section only renders when there is at least one. |
 | A lifecycle tracepoint is not attached | Extremely rare; the daemon logs which one and keeps collecting `sched_switch`. Check the daemon log. |
 | Window much shorter than `max_seconds` | `max_events` is the binding cap; raise it. |
-| `kernel drops` shows `0` | Expected: aya does not expose ring-buffer drop counts, so the field is always zero today. Do not read it as proof of completeness — use `events_evicted` and `window.truncated` instead. |
+| `kernel drops` shows `0` | Good: the BPF program counts records it could not queue (ring buffer full) in its per-CPU `DROPS` map, and the daemon reads it every second. A BPF object built before `DROPS` existed always reads 0, so on an old object check `events_evicted` and `window.truncated` instead. |
 | `blackbox status` says the daemon is unreachable | Check the socket path it lists; a non-root daemon falls back to `/tmp/blackboxd.sock`. A root-started daemon creates `/run/blackbox` and the socket itself with permissive modes (`0755` dir, `0666` socket, from v0.2.1) so the CLI works unprivileged; if a 0600-type `Permission denied` appears, a stale daemon from before v0.2.1 is listening — restart it. Sysadmins who pre-create `/run/blackbox` with a stricter mode control exactly who can reach the socket. |
 | `dump` or `stop` answers `permission denied` | Expected since v0.2.3: mutating requests are gated to the daemon's owner and root via `SO_PEERCRED` (`status` stays open). Rerun with `sudo`, or set `[ipc].restrict_mutations = false` in the config on a single-user box. |
 

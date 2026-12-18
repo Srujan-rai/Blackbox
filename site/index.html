@@ -539,26 +539,26 @@ blackboxd stopped</pre>
       <div>
         <h3>CPU, measured, worst case</h3>
         <figure>
-          <svg viewBox="0 0 520 260" role="img" aria-label="Overhead bars: machine-wide ~0.6 core and 26-63% slowdown on a switch-heavy microbenchmark; with the PID filter 1.5-4.7%">
+          <svg viewBox="0 0 520 260" role="img" aria-label="Overhead bars: machine-wide 20% slowdown on a switch-heavy microbenchmark; with the PID filter 1.5-4.7%, measured on v0.2">
             <g font-family="ui-monospace,Menlo,Consolas,monospace" font-size="11" fill="#111">
               <text x="0" y="20" font-weight="700">switch-heavy workload, worst-case microbenchmark</text>
               <text x="0" y="52">machine-wide</text>
-              <rect x="160" y="40" width="250" height="22" fill="#000"/>
-              <text x="418" y="56">+26 – 63%</text>
+              <rect x="160" y="40" width="200" height="22" fill="#000"/>
+              <text x="368" y="56">+20%</text>
               <text x="0" y="92">pid-filtered</text>
-              <rect x="160" y="80" width="52" height="22" fill="#fff" stroke="#000" stroke-width="2"/>
-              <text x="220" y="96">+1.5 – 4.7%</text>
-              <text x="0" y="132" font-size="10" fill="#444">daemon CPU itself: &lt;0.6 of a core busy; ~0.15% idle</text>
+              <rect x="160" y="80" width="47" height="22" fill="#fff" stroke="#000" stroke-width="2"/>
+              <text x="220" y="96">+1.5 – 4.7% (v0.2)</text>
+              <text x="0" y="132" font-size="10" fill="#444">daemon CPU itself: 2.2% of a core here; 0.5% on a light desktop</text>
               <line x1="160" y1="150" x2="160" y2="235" stroke="#000"/>
               <text x="160" y="250" text-anchor="middle">0</text>
-              <text x="410" y="250" text-anchor="middle">65%</text>
+              <text x="410" y="250" text-anchor="middle">25%</text>
             </g>
           </svg>
           <figcaption>05 · The tracepoint cost is real on switch-heavy hosts. The PID filter removes ingest (the bulk of it). This is why the default stance is honest: machine-wide is “dev box”, filtered is “production”.</figcaption>
         </figure>
         <p style="font-size:15px;color:var(--gray-700)">
           The numbers above are from the project's own benchmark on a noisy laptop
-          (i5-1135G7, kernel 6.8). A tracepoint still fires on every switch even when the
+          (i5-1135G7, kernel 7.0). A tracepoint still fires on every switch even when the
           filter drops the record; the hook cost is the floor.
         </p>
       </div>
@@ -667,11 +667,11 @@ blackboxd stopped</pre>
     <div class="sec-body">
       <table>
         <tr><th>Limit</th><th>What it means</th><th>Mitigation</th></tr>
-        <tr><td class="lead">Machine-wide overhead</td><td>Tracepoint fires on every switch; ~0.6 core + 26–63% worst case on switch-heavy load</td><td><code>filter_pids</code> → +1.5–4.7%; scope to the box that matters</td></tr>
+        <tr><td class="lead">Machine-wide overhead</td><td>Tracepoint fires on every switch; +20% worst case on switch-heavy load; daemon 2.2% of a core</td><td><code>filter_pids</code> → +1.5–4.7%; scope to the box that matters</td></tr>
         <tr><td class="lead">Bounded window</td><td>250k events / 30 s default; short at 500k switches/s</td><td>Raise <code>max_events</code>, PID-filter ingest</td></tr>
         <tr><td class="lead">History in RAM only</td><td>Daemon restart loses the window, and the crash you care about may kill the daemon</td><td>Persistent dump is the long-term answer (roadmap)</td></tr>
         <tr><td class="lead">I/O blind spots</td><td>Shows blocked-without-CPU, not the block reason</td><td>Block-layer sources planned</td></tr>
-        <tr><td class="lead">Young project</td><td>v0.2 · 30+ commits · single maintainer</td><td>180 tests, schema-versioned dumps, honest docs</td></tr>
+        <tr><td class="lead">Young project</td><td>v0.3 · 40+ commits · single maintainer</td><td>238 tests, schema-versioned dumps, honest docs</td></tr>
       </table>
     </div>
   </div>

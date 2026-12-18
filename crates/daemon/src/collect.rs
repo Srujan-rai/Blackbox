@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox_core::event::SchedSwitch;
+use blackbox_core::event::{SchedSwitch, RUNQ_UNKNOWN};
 use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRecord};
 use blackbox_core::oom;
 use blackbox_core::psi;
@@ -87,6 +87,19 @@ const DROP_REFRESH: Duration = Duration::from_secs(1);
 /// also the idle wakeup rate, so it stays small but need not be tiny.
 const IDLE_POLL_MS: u16 = 250;
 
+/// How long events are left to accumulate in the ring buffer between drains.
+///
+/// Without this the collector traces itself in a loop: blocking in `poll` is
+/// a `sched_switch`, that event makes the ring buffer readable, and the
+/// collector is woken to read the record of its own sleep. On an idle 8-CPU
+/// laptop that ran at about 247k sleeps/s, used 0.64 of a core, and flushed
+/// the whole history window every half second.
+///
+/// 10 ms caps it at about 100 wakeups/s. The 8 MiB `EVENTS` buffer holds
+/// about 116k records (64 bytes plus an 8-byte header), so it would take over
+/// 11M switches/s to fill it in that time.
+const COALESCE: Duration = Duration::from_millis(10);
+
 /// Events decoded before the runtime lock is taken to push them. Bounds how
 /// long the collector can spend outside the lock (and how much it can hold)
 /// even during a burst.
@@ -107,6 +120,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         events: mut ringbuf,
         mut lifecycle,
         drops,
+        runq,
     } = match load_and_attach(&object, &filter_pids) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -116,7 +130,25 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             return;
         }
     };
-    lock_runtime(&runtime).set_bpf_status(true, None);
+    let latency_enabled = {
+        let mut rt = lock_runtime(&runtime);
+        rt.set_bpf_status(true, None);
+        rt.set_runq_measured(runq);
+        rt.latency_enabled()
+    };
+    if !runq {
+        eprintln!(
+            "blackboxd: run-queue latency not measured ({} predates it, or the wakeup \
+             tracepoints are unavailable); delays cover preempted tasks only",
+            object.display()
+        );
+    }
+    if latency_enabled && !runq {
+        eprintln!(
+            "blackboxd: [latency] is enabled but run-queue latency is not measured; \
+             that trigger will never fire"
+        );
+    }
     if drops.is_none() {
         eprintln!(
             "blackboxd: {} has no DROPS map (older build); kernel-side drops will read 0",
@@ -147,7 +179,16 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     let mut malformed: u64 = 0;
     let mut malformed_lifecycle: u64 = 0;
 
+    // Set when a drain stopped at its batch cap with records possibly left.
+    let mut backlog = false;
+
     while !stop_requested() {
+        // At the top of the loop, so no `continue` below can skip it. Skipped
+        // only to catch up on a backlog.
+        if !backlog {
+            thread::sleep(COALESCE);
+        }
+
         // Wait for data with a timeout so quiet systems still notice the stop
         // flag. aya's `RingBuf::next` is non-blocking with no blocking
         // variant, so poll(2) on the ring buffers' fds is the wait.
@@ -179,6 +220,9 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         while batch.len() < MAX_BATCH {
             let Some(item) = ringbuf.next() else { break };
             match SchedSwitch::from_bytes(&item) {
+                // Without run-queue tracking those 4 bytes are undefined
+                // padding from an older object, not a measurement.
+                Some(event) if !runq => batch.push(event.with_runq(RUNQ_UNKNOWN)),
                 Some(event) => batch.push(event),
                 None => {
                     malformed += 1;
@@ -215,6 +259,8 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             }
         }
 
+        backlog = batch.len() >= MAX_BATCH || lifecycle_batch.len() >= MAX_BATCH;
+
         if let Some(drops) = drops.as_ref() {
             if last_drop_read.elapsed() >= DROP_REFRESH {
                 last_drop_read = Instant::now();
@@ -230,7 +276,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         lifecycle_collected += lifecycle_batch.len() as u64;
         let mut rt = lock_runtime(&runtime);
         for event in batch {
-            rt.history_mut().push(event);
+            rt.record_switch(event);
         }
         for event in lifecycle_batch {
             rt.lifecycle_mut().push(event);
@@ -256,9 +302,13 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
 pub fn run_triggers(runtime: SharedRuntime) {
     // Read once: the config is immutable for the daemon's lifetime (no
     // reload), and holding the lock just for this would be pointless.
-    let (poll_interval_ms, oom_enabled) = {
+    let (poll_interval_ms, oom_enabled, latency_enabled) = {
         let rt = lock_runtime(&runtime);
-        (rt.config().pressure.poll_interval_ms, rt.oom_enabled())
+        (
+            rt.config().pressure.poll_interval_ms,
+            rt.oom_enabled(),
+            rt.latency_enabled(),
+        )
     };
     let poll_interval = Duration::from_millis(poll_interval_ms);
     eprintln!(
@@ -347,6 +397,24 @@ pub fn run_triggers(runtime: SharedRuntime) {
                         );
                     }
                     oom_broken = Some(err.to_string());
+                }
+            }
+        }
+
+        // Fed by the collector, so without BPF there are no waits and this
+        // never fires. Bound with `let` first: `dump_now` takes the lock again.
+        if latency_enabled {
+            let fired = lock_runtime(&runtime).observe_latency();
+            if let Some(fired) = fired {
+                let detail = fired.describe();
+                match dump_now(&runtime, &fired.reason(), Some(&detail), None) {
+                    Ok(path) => eprintln!(
+                        "blackboxd: latency trigger fired ({detail}), wrote {}",
+                        path.display()
+                    ),
+                    Err(err) => {
+                        eprintln!("blackboxd: latency trigger fired but the dump failed: {err:#}")
+                    }
                 }
             }
         }

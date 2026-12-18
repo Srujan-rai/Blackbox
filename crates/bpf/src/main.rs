@@ -29,7 +29,7 @@ use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_kernel_str_bytes,
 };
 use aya_ebpf::macros::{map, tracepoint};
-use aya_ebpf::maps::{Array, PerCpuArray, RingBuf};
+use aya_ebpf::maps::{Array, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::TracePointContext;
 use aya_ebpf::EbpfContext;
 
@@ -51,6 +51,10 @@ pub struct SchedSwitch {
     pub cpu: u32,
     pub prev_comm: [u8; 16],
     pub next_comm: [u8; 16],
+    /// Run-queue wait of `next_pid` in ns (0 = unmeasured, u32::MAX =
+    /// saturated). Explicit, not padding: padding bytes are undefined, and
+    /// userspace must be able to trust a 0 here.
+    pub runq_ns: u32,
 }
 
 // Keep the wire struct byte-identical to blackbox_core::event::SchedSwitch.
@@ -133,12 +137,25 @@ static FILTER: Array<u32> = Array::with_max_entries((FILTER_MAX + 1) as u32, 0);
 /// range (`1..FILTER_MAX + 1`) so the verifier can prove termination, and
 /// breaks early once `count` is exhausted.
 fn passes_filter(pid: u32, peer: u32) -> bool {
-    let count = match FILTER.get(0) {
+    listed(filter_count(), pid, peer)
+}
+
+/// Number of pids in the filter; 0 means "no filter, trace everything".
+///
+/// The map is created by the load and never goes away; if it somehow fails
+/// to read, filter nothing rather than trace nothing.
+#[inline(always)]
+fn filter_count() -> u32 {
+    match FILTER.get(0) {
         Some(c) => *c,
-        // The map is created by the load and never goes away; if it somehow
-        // fails to read, filter nothing rather than trace nothing.
-        None => return true,
-    };
+        None => 0,
+    }
+}
+
+/// True when `pid` or `peer` is in a filter of `count` entries (or there is
+/// no filter). Split from [`passes_filter`] so `sched_switch` reads the count
+/// once and can ask about each side separately.
+fn listed(count: u32, pid: u32, peer: u32) -> bool {
     if count == 0 {
         return true;
     }
@@ -153,6 +170,61 @@ fn passes_filter(pid: u32, peer: u32) -> bool {
         }
     }
     false
+}
+
+/// When each runnable-but-not-running task became runnable: pid -> ktime ns.
+///
+/// Written on wakeup (`sched_wakeup`, `sched_wakeup_new`) and when a task is
+/// switched out still runnable (preempted or yielded); consumed (read and
+/// deleted) when the task is switched back in, which is where the wait is
+/// measured. LRU so a task that vanishes without being switched in (an exit
+/// we missed) can never fill the map: the oldest entries simply age out.
+/// 32k entries cover every runnable task on any realistic machine at once.
+const RUNQ_ENTRIES: u32 = 1 << 15;
+
+#[map]
+static RUNQ: LruHashMap<u32, u64> = LruHashMap::with_max_entries(RUNQ_ENTRIES, 0);
+
+/// `prev_state` bit for involuntary preemption (ftrace `R+`). Mirrors
+/// blackbox_core::event::TASK_REPORT_MAX.
+const TASK_REPORT_MAX: i64 = 0x100;
+
+#[inline(always)]
+fn still_runnable(prev_state: i64) -> bool {
+    prev_state == 0 || prev_state & TASK_REPORT_MAX != 0
+}
+
+/// Note that `pid` became runnable at `now`. Failures are ignored: a missing
+/// entry only means that one wait reads as unmeasured.
+#[inline(always)]
+fn mark_runnable(pid: u32, now: u64) {
+    if pid != 0 {
+        let _ = RUNQ.insert(&pid, &now, 0);
+    }
+}
+
+/// Take `pid`'s enqueue time and turn it into a wait, or 0 when unknown.
+#[inline(always)]
+fn take_wait(pid: u32, now: u64) -> u32 {
+    if pid == 0 {
+        return 0;
+    }
+    let since = match unsafe { RUNQ.get(&pid) } {
+        Some(ts) => *ts,
+        None => return 0,
+    };
+    let _ = RUNQ.remove(&pid);
+    // Clocks are per-CPU but synchronised; a wakeup stamped on another CPU a
+    // hair "after" this switch is a zero-length wait, not a huge one.
+    let wait = now.saturating_sub(since);
+    if wait == 0 {
+        // 0 means "unmeasured" on the wire; a real wait is at least 1ns.
+        1
+    } else if wait > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        wait as u32
+    }
 }
 
 #[tracepoint]
@@ -198,12 +270,32 @@ pub fn sched_switch(ctx: TracePointContext) -> u32 {
 
     // Apply the optional pid filter before doing any of the per-event work
     // (timestamp, record build, output).
-    if !passes_filter(prev_pid, next_pid) {
+    let filter = filter_count();
+    if !listed(filter, prev_pid, next_pid) {
         return 0;
     }
 
+    let now = unsafe { bpf_ktime_get_ns() };
+    // A task that leaves still runnable starts waiting now; the incoming
+    // task's wait, from whichever made it runnable last, ends now.
+    //
+    // Under a pid filter a switch is kept when *either* side is listed, but
+    // only a listed task has all of its switches and wakeups seen. Timing an
+    // unlisted side would pair a stale enqueue stamp with a much later
+    // switch-in (everything in between was filtered out) and report an
+    // inflated wait, so only listed tasks are timed; the other side reads as
+    // unmeasured (0).
+    if still_runnable(prev_state) && listed(filter, prev_pid, prev_pid) {
+        mark_runnable(prev_pid, now);
+    }
+    let runq_ns = if listed(filter, next_pid, next_pid) {
+        take_wait(next_pid, now)
+    } else {
+        0
+    };
+
     let ev = SchedSwitch {
-        ts_ns: unsafe { bpf_ktime_get_ns() },
+        ts_ns: now,
         prev_state,
         prev_pid,
         next_pid,
@@ -213,6 +305,7 @@ pub fn sched_switch(ctx: TracePointContext) -> u32 {
         cpu: unsafe { aya_ebpf::helpers::bpf_get_smp_processor_id() },
         prev_comm,
         next_comm,
+        runq_ns,
     };
 
     // A failed output is dropped, never retried. Blocking or reserving space
@@ -253,6 +346,52 @@ fn read_data_loc_name(ctx: &TracePointContext, loc: u32) -> [u8; 16] {
     // a failure leaves zeros. Force the final byte so the buffer always ends.
     name[15] = 0;
     name
+}
+
+/// Where `pid` sits in the `sched_wakeup` / `sched_wakeup_new` record,
+/// written by the daemon from tracefs (both events share one format). 0 =
+/// unknown, use the classic 24 (after the inline `comm[16]` at 8). Resolved
+/// at runtime for the same reason as `FORK_LAYOUT`: comm fields have moved
+/// to `__data_loc` on newer kernels, which shifts everything after them.
+#[map]
+static WAKEUP_LAYOUT: Array<u32> = Array::with_max_entries(1, 0);
+
+const WAKEUP_PID_DEFAULT: u32 = 24;
+
+/// Record that the woken task is now runnable. Emits nothing to userspace:
+/// the wait is reported on the switch that ends it, so wakeups cost a map
+/// write and no ring buffer traffic.
+#[inline(always)]
+fn on_wakeup(ctx: &TracePointContext) -> u32 {
+    let mut off = match WAKEUP_LAYOUT.get(0) {
+        Some(o) => *o,
+        None => 0,
+    };
+    if off == 0 || off > 1024 {
+        off = WAKEUP_PID_DEFAULT;
+    }
+    let pid: u32 = match unsafe { ctx.read_at(off as usize) } {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    // Under a pid filter, only waits that a kept switch can report matter.
+    if !passes_filter(pid, pid) {
+        return 0;
+    }
+    mark_runnable(pid, unsafe { bpf_ktime_get_ns() });
+    0
+}
+
+/// `sched_wakeup` -- a sleeping task was put on a run queue.
+#[tracepoint]
+pub fn sched_wakeup(ctx: TracePointContext) -> u32 {
+    on_wakeup(&ctx)
+}
+
+/// `sched_wakeup_new` -- a newly forked task was put on a run queue.
+#[tracepoint]
+pub fn sched_wakeup_new(ctx: TracePointContext) -> u32 {
+    on_wakeup(&ctx)
 }
 
 /// Where `child_pid` sits in the `sched_process_fork` record, written by the
@@ -369,6 +508,9 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
         Ok(v) => v,
         Err(_) => return 0,
     };
+    // An exiting task will never be switched in again; drop any pending
+    // enqueue so a recycled pid cannot inherit it.
+    let _ = RUNQ.remove(&pid);
     if !passes_filter(pid, 0) {
         return 0;
     }

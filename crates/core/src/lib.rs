@@ -15,6 +15,7 @@ pub mod event;
 pub mod history;
 pub mod hostinfo;
 pub mod ipc;
+pub mod latency;
 pub mod lifecycle;
 pub mod oncpu;
 pub mod oom;
@@ -25,12 +26,16 @@ pub mod tracefs;
 
 pub use config::Config;
 pub use dump::{Dump, DumpEvent, OverheadInfo, TriggerInfo, WindowInfo, SCHEMA_VERSION};
-pub use event::{is_runnable_state, SchedSwitch, IDLE_PID, TASK_REPORT_MAX, TASK_RUNNING};
+pub use event::{
+    is_runnable_state, SchedSwitch, IDLE_PID, RUNQ_SATURATED, RUNQ_UNKNOWN, TASK_REPORT_MAX,
+    TASK_RUNNING,
+};
 pub use history::HistoryRing;
 pub use hostinfo::{collect, uptime_ns};
 pub use ipc::{
     default_socket_path, DumpResult, Request, Response, StatusInfo, DEFAULT_SOCKET_PATHS,
 };
+pub use latency::{LatencyConfig, LatencyFired, LatencyMonitor};
 pub use lifecycle::{LifecycleEvent, LifecycleKind, LifecycleRecord, LifecycleRing};
 pub use oncpu::{gaps, reconstruct, OnCpuSlice, TaskGap};
 pub use oom::{OomFired, OomMonitor};

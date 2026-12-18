@@ -2,6 +2,7 @@ use blackbox_core::config::{Config, DumpConfig};
 use blackbox_core::dump::{Dump, DumpEvent, HostSnapshot, OverheadInfo, TriggerInfo};
 use blackbox_core::event::SchedSwitch;
 use blackbox_core::history::HistoryRing;
+use blackbox_core::latency::{LatencyFired, LatencyMonitor};
 use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRing};
 use blackbox_core::oom::{OomFired, OomMonitor};
 use blackbox_core::psi::{PressureMonitor, PsiSnapshot, TriggerFired};
@@ -31,6 +32,7 @@ pub struct Runtime {
     lifecycle: LifecycleRing,
     monitor: PressureMonitor,
     oom: OomMonitor,
+    latency: LatencyMonitor,
     config: Config,
     last_trigger_reason: Option<String>,
     last_trigger_time: Option<u64>, // unix ns
@@ -40,6 +42,7 @@ pub struct Runtime {
     host_snapshot: HostSnapshot,
     bpf_attached: bool,
     bpf_error: Option<String>,
+    runq_measured: bool,
 }
 
 /// Everything a dump needs, copied out of the runtime under its lock.
@@ -62,6 +65,7 @@ pub struct Capture {
     host: HostSnapshot,
     generated_unix_ns: u64,
     clock_offset_ns: i64,
+    runq_measured: bool,
 }
 
 impl Capture {
@@ -102,7 +106,7 @@ impl Capture {
             lifecycle_dropped_kernel: self.lifecycle_kernel_drops,
         };
 
-        Dump::new(
+        let mut dump = Dump::new(
             self.trigger,
             start_mono,
             end_mono,
@@ -115,7 +119,9 @@ impl Capture {
             // Eviction means a configured cap let events fall out of the
             // window, which is exactly what `truncated` promises to report.
             self.events_evicted > 0,
-        )
+        );
+        dump.runq_measured = self.runq_measured;
+        dump
     }
 }
 
@@ -146,6 +152,7 @@ impl Runtime {
         let proc_root = PathBuf::from("/proc");
         let host_snapshot = collect_host(&proc_root);
         let oom = OomMonitor::new(config.pressure.triggers.oom.enabled);
+        let latency = LatencyMonitor::new(config.latency);
         // Lifecycle events are far rarer than sched_switch, so the same caps
         // are generous in practice while keeping the window identical.
         let lifecycle = LifecycleRing::new(config.history.max_events, config.history.max_seconds);
@@ -154,6 +161,7 @@ impl Runtime {
             lifecycle,
             monitor,
             oom,
+            latency,
             config,
             last_trigger_reason: None,
             last_trigger_time: None,
@@ -163,6 +171,7 @@ impl Runtime {
             host_snapshot,
             bpf_attached: false,
             bpf_error: None,
+            runq_measured: false,
         }
     }
 
@@ -173,6 +182,21 @@ impl Runtime {
     /// Fold one `oom_kill` counter reading in; `Some` means a new kill happened.
     pub fn observe_oom(&mut self, total: u64) -> Option<OomFired> {
         self.oom.observe(total)
+    }
+
+    /// Add one switch to the history window and the latency sample.
+    pub fn record_switch(&mut self, event: SchedSwitch) {
+        self.latency.record(&event);
+        self.history.push(event);
+    }
+
+    /// Close the current latency sample; `Some` means the trigger fired.
+    pub fn observe_latency(&mut self) -> Option<LatencyFired> {
+        self.latency.observe()
+    }
+
+    pub fn latency_enabled(&self) -> bool {
+        self.latency.enabled()
     }
 
     pub fn oom_enabled(&self) -> bool {
@@ -222,6 +246,15 @@ impl Runtime {
     pub fn set_bpf_status(&mut self, attached: bool, error: Option<String>) {
         self.bpf_attached = attached;
         self.bpf_error = error;
+    }
+
+    /// Record whether the attached object measures run-queue latency.
+    pub fn set_runq_measured(&mut self, measured: bool) {
+        self.runq_measured = measured;
+    }
+
+    pub fn runq_measured(&self) -> bool {
+        self.runq_measured
     }
 
     pub fn bpf_attached(&self) -> bool {
@@ -281,6 +314,7 @@ impl Runtime {
             host,
             generated_unix_ns,
             clock_offset_ns,
+            runq_measured: self.runq_measured,
         }
     }
 
@@ -532,6 +566,23 @@ mod tests {
         };
         let history = HistoryRing::new(100, 30);
         Runtime::new(history, PressureMonitor::new(vec![]), config)
+    }
+
+    #[test]
+    fn recorded_switches_feed_both_the_history_and_the_latency_trigger() {
+        let mut config = Config::default();
+        config.latency.enabled = true;
+        config.latency.p99_ms = 10;
+        config.latency.consecutive = 1;
+        let mut rt = Runtime::new(HistoryRing::default(), PressureMonitor::default(), config);
+        for i in 0..100 {
+            rt.record_switch(SchedSwitch::new(i, 0, 1, 2, 0, b"a", b"b").with_runq(20_000_000));
+        }
+        assert_eq!(rt.history().len(), 100);
+        let fired = rt.observe_latency().expect("p99 is 20ms, limit 10ms");
+        let dump = rt.build_dump(&fired.reason(), Some(&fired.describe()));
+        assert_eq!(dump.trigger.reason, "runq_latency");
+        assert!(dump.trigger.detail.contains("p99 >= 10ms"));
     }
 
     #[test]
@@ -793,6 +844,21 @@ mod tests {
         let fired = rt.observe_oom(8).expect("three kills");
         assert_eq!(fired.delta, 3);
         assert!(fired.describe().contains("3 times"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dumps_carry_whether_runq_latency_was_measured() {
+        let dir = scratch("runq-flag");
+        let mut rt = runtime_in(&dir, None);
+        rt.history_mut()
+            .push(SchedSwitch::new(1_000, 0, 1, 2, 0, b"a", b"b").with_runq(4_000));
+        let off = rt.build_dump("manual", None);
+        assert!(!off.runq_measured, "off until the collector says otherwise");
+        rt.set_runq_measured(true);
+        let on = rt.build_dump("manual", None);
+        assert!(on.runq_measured);
+        assert_eq!(on.events[0].runq_ns, 4_000);
         let _ = fs::remove_dir_all(&dir);
     }
 

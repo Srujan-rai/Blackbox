@@ -33,6 +33,15 @@ pub fn is_runnable_state(prev_state: i64) -> bool {
 /// is excluded from rankings and latency, and counted as idle time instead.
 pub const IDLE_PID: u32 = 0;
 
+/// `runq_ns` value meaning "not measured": the incoming task's enqueue was
+/// not seen (it became runnable before the trace started, the object predates
+/// run-queue tracking, or the incoming task is the idle task).
+pub const RUNQ_UNKNOWN: u32 = 0;
+
+/// `runq_ns` value meaning "at least this long": the wait did not fit in 32
+/// bits of nanoseconds (about 4.29 s), so the BPF program saturated it.
+pub const RUNQ_SATURATED: u32 = u32::MAX;
+
 /// A single `sched_switch` observation.
 ///
 /// This is the layout the BPF program writes into the ring buffer, so it must
@@ -55,6 +64,16 @@ pub struct SchedSwitch {
     pub cpu: u32,
     pub prev_comm: [u8; COMM_LEN],
     pub next_comm: [u8; COMM_LEN],
+    /// How long the incoming task waited on a run queue before this switch
+    /// put it on a CPU, in nanoseconds: from its wakeup (`sched_wakeup` /
+    /// `sched_wakeup_new`) or from the switch that preempted it, whichever
+    /// made it runnable last. Measured in BPF, where both ends are visible.
+    ///
+    /// [`RUNQ_UNKNOWN`] (0) when unmeasured; [`RUNQ_SATURATED`] when longer
+    /// than `u32` nanoseconds. Occupies what was trailing padding before
+    /// schema 3, so the record is still 64 bytes; an older object leaves it
+    /// undefined, and the daemon zeroes it for such objects.
+    pub runq_ns: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<SchedSwitch>() == 64);
@@ -78,6 +97,25 @@ impl SchedSwitch {
             cpu,
             prev_comm: comm_bytes(prev_comm),
             next_comm: comm_bytes(next_comm),
+            runq_ns: RUNQ_UNKNOWN,
+        }
+    }
+
+    /// The same event with a measured run-queue wait for the incoming task.
+    pub fn with_runq(mut self, runq_ns: u32) -> Self {
+        self.runq_ns = runq_ns;
+        self
+    }
+
+    /// The incoming task's run-queue wait, when one was measured.
+    ///
+    /// `None` for [`RUNQ_UNKNOWN`] and for the idle task, which is never
+    /// "waiting" for a CPU: it is what a CPU runs when nothing is.
+    pub fn runq_wait_ns(&self) -> Option<u64> {
+        if self.runq_ns == RUNQ_UNKNOWN || self.next_pid == IDLE_PID {
+            None
+        } else {
+            Some(u64::from(self.runq_ns))
         }
     }
 
@@ -105,6 +143,7 @@ impl SchedSwitch {
             cpu: u32::from_ne_bytes(field(bytes, offset_of!(Self, cpu))?),
             prev_comm: field(bytes, offset_of!(Self, prev_comm))?,
             next_comm: field(bytes, offset_of!(Self, next_comm))?,
+            runq_ns: u32::from_ne_bytes(field(bytes, offset_of!(Self, runq_ns))?),
         })
     }
 
@@ -144,6 +183,34 @@ pub fn comm_to_str(bytes: &[u8; COMM_LEN]) -> &str {
     // The kernel comm is ASCII in practice, but a task can rename itself to
     // non-UTF-8 bytes, so degrade rather than panic.
     std::str::from_utf8(&bytes[..end]).unwrap_or("<non-utf8>")
+}
+
+/// Make an untrusted string safe to print on a terminal.
+///
+/// Task names are chosen by whoever owns the task (`prctl(PR_SET_NAME)`), so
+/// they can carry escape sequences that rewrite the screen, or a newline that
+/// forges a report line. Control characters, and invisible characters that
+/// reorder or hide text, are shown as Rust-style escapes. Dumps keep the
+/// original; only text output goes through this.
+pub(crate) fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    fn unsafe_char(c: char) -> bool {
+        c.is_control()
+            || matches!(c,
+                '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    }
+    if !s.contains(unsafe_char) {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if unsafe_char(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
 }
 
 #[cfg(test)]
@@ -211,6 +278,7 @@ mod tests {
         out[24..28].copy_from_slice(&ev.cpu.to_ne_bytes());
         out[28..44].copy_from_slice(&ev.prev_comm);
         out[44..60].copy_from_slice(&ev.next_comm);
+        out[60..64].copy_from_slice(&ev.runq_ns.to_ne_bytes());
         out
     }
 
@@ -226,6 +294,7 @@ mod tests {
         assert_eq!(offset_of!(SchedSwitch, cpu), 24);
         assert_eq!(offset_of!(SchedSwitch, prev_comm), 28);
         assert_eq!(offset_of!(SchedSwitch, next_comm), 44);
+        assert_eq!(offset_of!(SchedSwitch, runq_ns), 60);
     }
 
     #[test]
@@ -238,9 +307,11 @@ mod tests {
             TASK_RUNNING,
             b"kworker/0:1",
             b"systemd-journal",
-        );
+        )
+        .with_runq(12_345);
         let decoded = SchedSwitch::from_bytes(&wire_bytes(&ev)).expect("record must decode");
         assert_eq!(decoded, ev);
+        assert_eq!(decoded.runq_wait_ns(), Some(12_345));
         assert_eq!(decoded.prev_comm_str(), "kworker/0:1");
         assert_eq!(decoded.next_comm_str(), "systemd-journal");
     }
@@ -255,6 +326,17 @@ mod tests {
         let decoded = SchedSwitch::from_bytes(&wire_bytes(&ev)).expect("record must decode");
         assert_eq!(decoded, ev);
         assert_eq!(decoded.prev_comm_str(), "<non-utf8>");
+    }
+
+    #[test]
+    fn runq_wait_is_none_when_unknown_or_idle() {
+        let unknown = SchedSwitch::new(0, 0, 1, 2, 0, b"a", b"b");
+        assert_eq!(unknown.runq_wait_ns(), None);
+        // The idle task never waits for a CPU, whatever the field says.
+        let idle = SchedSwitch::new(0, 0, 1, IDLE_PID, 0, b"a", b"swapper/0").with_runq(500);
+        assert_eq!(idle.runq_wait_ns(), None);
+        let saturated = SchedSwitch::new(0, 0, 1, 2, 0, b"a", b"b").with_runq(RUNQ_SATURATED);
+        assert_eq!(saturated.runq_wait_ns(), Some(u64::from(u32::MAX)));
     }
 
     #[test]
