@@ -54,6 +54,10 @@ pub struct StatusInfo {
     /// older daemon that does not have the field.
     #[serde(default)]
     pub filter_pids: Vec<u32>,
+    /// Whether run-queue latency (wakeup to switch-in) is being measured.
+    /// False with an older BPF object. `#[serde(default)]` for older daemons.
+    #[serde(default)]
+    pub runq_measured: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +110,7 @@ mod tests {
             bpf_attached: true,
             bpf_error: None,
             filter_pids: vec![42, 43],
+            runq_measured: false,
         });
         let text = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<Response>(&text).unwrap() {

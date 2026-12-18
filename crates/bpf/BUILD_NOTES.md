@@ -56,3 +56,13 @@ offsets come from `/sys/kernel/tracing/events/sched/sched_switch/format`:
 Reading the wrong offset is silent — no error, just wrong names and pids — so
 these are checked against the format file in review, and the wire struct they
 are packed into is asserted to stay 64 bytes.
+
+`sched_wakeup` / `sched_wakeup_new` read only `pid`, at an offset the daemon
+takes from `sched_wakeup`'s format file into `WAKEUP_LAYOUT` (default 24).
+The wire struct's last 4 bytes are `runq_ns`, an explicit field rather than
+padding, so the value userspace reads is always defined.
+
+The `DROPS` counter and the run-queue wait use `wrapping_add` /
+`saturating_sub` and explicit clamps, never `+=` or `-`: the BPF profile has
+overflow checks on, and a checked operation drags in a panic path the verifier
+rejects ("last insn is not an exit or jmp").

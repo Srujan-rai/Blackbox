@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// The event record is also a BPF wire struct, so changing its layout requires
 /// bumping this as well as rebuilding the BPF object. Version 2 added the
-/// `lifecycle` array (fork/exec/exit); version 1 dumps still load.
-pub const SCHEMA_VERSION: u32 = 2;
+/// `lifecycle` array (fork/exec/exit). Version 3 added per-event `runq_ns`
+/// (run-queue latency measured in BPF) and the top-level `runq_measured`.
+/// Older dumps still load; they simply have no run-queue measurements.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The oldest schema this build can still read.
 pub const MIN_SCHEMA_VERSION: u32 = 1;
@@ -40,6 +42,15 @@ pub struct DumpEvent {
     pub prev_state: i64,
     pub next_pid: u32,
     pub next_comm: String,
+    /// Nanoseconds the incoming task waited on a run queue before this
+    /// switch; see [`SchedSwitch::runq_ns`]. Omitted when 0 (unmeasured), and
+    /// absent in dumps before schema 3.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub runq_ns: u32,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 impl From<&SchedSwitch> for DumpEvent {
@@ -52,6 +63,7 @@ impl From<&SchedSwitch> for DumpEvent {
             prev_state: ev.prev_state,
             next_pid: ev.next_pid,
             next_comm: ev.next_comm_str().to_owned(),
+            runq_ns: ev.runq_ns,
         }
     }
 }
@@ -136,6 +148,12 @@ pub struct Dump {
     /// empty so old traces still load.
     #[serde(default)]
     pub lifecycle: Vec<LifecycleEvent>,
+    /// True when the recording object measured run-queue latency (wakeup to
+    /// switch-in) for this window. False for dumps before schema 3 and for
+    /// objects without the wakeup tracepoints: then scheduler delay is only
+    /// known for preempted tasks, and a woken task's wait reads as blocked.
+    #[serde(default)]
+    pub runq_measured: bool,
 }
 
 /// Host facts worth having next to every dump, since a trace without them is
@@ -177,6 +195,7 @@ impl Dump {
                     e.prev_comm.as_bytes(),
                     e.next_comm.as_bytes(),
                 )
+                .with_runq(e.runq_ns)
             })
             .collect();
         crate::oncpu::reconstruct(&events, self.window.end_monotonic_ns)
@@ -243,6 +262,7 @@ impl Dump {
             overhead,
             events,
             lifecycle,
+            runq_measured: false,
         }
     }
 }
@@ -260,6 +280,7 @@ mod tests {
             prev_state: state,
             next_pid: next,
             next_comm: "next".into(),
+            runq_ns: 0,
         }
     }
 
@@ -337,12 +358,81 @@ mod tests {
             .contains("unsupported schema_version"));
     }
 
+    /// A dump exactly as the schema 1 writer produced it: no `lifecycle`, no
+    /// lifecycle counters, no run-queue fields. Deliberately literal text
+    /// rather than today's struct with fields removed, so a field added later
+    /// without `#[serde(default)]` breaks this test instead of old traces.
+    const V1_DUMP: &str = r#"{
+      "schema_version": 1,
+      "generated_unix_ns": 1700000021000000000,
+      "clock_offset_ns": 1700000000000000000,
+      "trigger": { "reason": "psi_memory", "detail": "avg10 crossed" },
+      "window": {
+        "start_monotonic_ns": 1000000000,
+        "end_monotonic_ns": 5000000000,
+        "start_unix_ns": 1700000001000000000,
+        "end_unix_ns": 1700000005000000000,
+        "span_ns": 4000000000,
+        "truncated": false
+      },
+      "host": { "hostname": "box", "kernel": "6.8.0", "boot_id": "b", "uptime_ns": 5000000000 },
+      "overhead": { "events_recorded": 4, "events_evicted": 0, "events_dropped_kernel": 7 },
+      "events": [
+        { "ts_ns": 1000000000, "cpu": 0, "prev_pid": 0, "prev_comm": "swapper/0",
+          "prev_state": 0, "next_pid": 10, "next_comm": "postgres" },
+        { "ts_ns": 2000000000, "cpu": 0, "prev_pid": 10, "prev_comm": "postgres",
+          "prev_state": 256, "next_pid": 11, "next_comm": "backup" },
+        { "ts_ns": 4000000000, "cpu": 0, "prev_pid": 11, "prev_comm": "backup",
+          "prev_state": 1, "next_pid": 10, "next_comm": "postgres" },
+        { "ts_ns": 5000000000, "cpu": 0, "prev_pid": 10, "prev_comm": "postgres",
+          "prev_state": 1, "next_pid": 0, "next_comm": "swapper/0" }
+      ]
+    }"#;
+
     #[test]
-    fn validation_accepts_an_older_but_supported_schema() {
-        // Version 1 predates the lifecycle array; it must still load.
-        let mut d = dump();
-        d.schema_version = 1;
+    fn a_real_v1_dump_loads_and_analyses() {
+        let d: Dump = serde_json::from_str(V1_DUMP).unwrap();
         assert_eq!(d.validate(), Ok(()));
+        assert!(d.lifecycle.is_empty());
+        assert!(!d.runq_measured);
+        assert_eq!(d.overhead.events_dropped_kernel, 7);
+        assert_eq!(d.overhead.lifecycle_dropped_kernel, 0);
+
+        // Not just parseable: postgres was preempted for two seconds, and that
+        // must still come out as scheduler delay.
+        let gaps = d.gaps();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!((gaps[0].pid, gaps[0].runnable), (10, true));
+        assert_eq!(gaps[0].duration_ns(), 2_000_000_000);
+
+        let report = crate::report::render_report(&d);
+        assert!(report.contains("postgres"));
+        assert!(crate::perfetto::to_chrome_json(&d).is_ok());
+    }
+
+    #[test]
+    fn a_v2_dump_without_runq_fields_still_loads_as_unmeasured() {
+        // Strip what schema 3 added, as a v2 writer would have produced it.
+        let mut d = dump();
+        d.events[0].runq_ns = 900;
+        d.runq_measured = true;
+        let mut value = serde_json::to_value(&d).unwrap();
+        value["schema_version"] = 2.into();
+        value.as_object_mut().unwrap().remove("runq_measured");
+        for ev in value["events"].as_array_mut().unwrap() {
+            ev.as_object_mut().unwrap().remove("runq_ns");
+        }
+        let back: Dump = serde_json::from_value(value).unwrap();
+        assert_eq!(back.validate(), Ok(()));
+        assert!(!back.runq_measured);
+        assert!(back.events.iter().all(|e| e.runq_ns == 0));
+        assert!(back.slices().iter().all(|s| s.runq_ns.is_none()));
+    }
+
+    #[test]
+    fn unmeasured_waits_are_left_out_of_the_json() {
+        let text = serde_json::to_string(&dump()).unwrap();
+        assert!(!text.contains("runq_ns"), "zero waits cost no bytes");
     }
 
     #[test]

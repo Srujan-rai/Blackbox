@@ -138,6 +138,7 @@ fn handle_client(
                 bpf_attached: rt.bpf_attached(),
                 bpf_error: rt.bpf_error().clone(),
                 filter_pids: rt.config().bpf.filter_pids.clone(),
+                runq_measured: rt.runq_measured(),
             })
         }
         Request::Dump { output } => {

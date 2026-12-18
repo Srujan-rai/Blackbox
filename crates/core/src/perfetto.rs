@@ -9,12 +9,14 @@
 //!
 //! The event model is the classic one: one complete (`ph:"X"`) event per
 //! on-CPU slice, per task, so each task gets a track and a stall shows up as a
-//! gap in it.
+//! gap in it. Gaps where the task was runnable but had no CPU (scheduler
+//! latency) are drawn as `runnable` slices on the same track, so waiting is
+//! visible at a glance instead of hiding in slice arguments.
 
 use serde_json::{json, Value};
 
 use crate::dump::Dump;
-use crate::oncpu::OnCpuSlice;
+use crate::oncpu::{self, OnCpuSlice};
 
 /// Knobs for export size versus completeness.
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +77,11 @@ pub fn to_chrome_json_with(dump: &Dump, opts: ExportOptions) -> Result<String, s
     }
 
     for s in &kept {
+        let mut args = json!({ "cpu": s.cpu, "comm": s.comm });
+        // Click a slice in Perfetto to see how long the task queued for it.
+        if let Some(wait) = s.runq_ns {
+            args["runq_wait_us"] = json!(ns_to_us(wait));
+        }
         events.push(json!({
             "name": "on-cpu",
             "cat": "sched",
@@ -86,7 +93,28 @@ pub fn to_chrome_json_with(dump: &Dump, opts: ExportOptions) -> Result<String, s
             "dur": ns_to_us(s.duration_ns()).max(0.001),
             "pid": s.pid,
             "tid": s.pid,
-            "args": { "cpu": s.cpu, "comm": s.comm },
+            "args": args,
+        }));
+    }
+
+    // Runnable gaps between a task's slices: it wanted a CPU and did not
+    // have one. They sit strictly between that task's on-CPU slices, so they
+    // never overlap them on the track. A wait that began before the window
+    // (a first slice's measured run-queue wait) is clipped to the window.
+    for g in oncpu::gaps(&kept).into_iter().filter(|g| g.runnable) {
+        let start = g.start_ns.max(base_ns);
+        if g.end_ns <= start {
+            continue;
+        }
+        events.push(json!({
+            "name": "runnable",
+            "cat": "sched",
+            "ph": "X",
+            "ts": ns_to_us(start - base_ns),
+            "dur": ns_to_us(g.end_ns - start).max(0.001),
+            "pid": g.pid,
+            "tid": g.pid,
+            "args": { "waiting_for_cpu_us": ns_to_us(g.end_ns - start) },
         }));
     }
 
@@ -195,6 +223,7 @@ mod tests {
             prev_state: state,
             next_pid: next,
             next_comm: format!("task{next}"),
+            runq_ns: 0,
         }
     }
 
@@ -246,7 +275,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| e["ph"] == "X")
+            .filter(|e| e["ph"] == "X" && e["name"] == "on-cpu")
             .collect();
         // task1, task2, task1 across the window.
         assert_eq!(slices.len(), 3);
@@ -260,10 +289,65 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|e| e["ph"] == "X")
+            .find(|e| e["ph"] == "X" && e["name"] == "on-cpu")
             .unwrap();
         assert_eq!(first["ts"].as_f64(), Some(0.0));
         assert_eq!(first["dur"].as_f64(), Some(1_000_000.0));
+    }
+
+    #[test]
+    fn runnable_gaps_become_their_own_slices() {
+        // task1 yields at 1s (prev_state 0, still runnable) and gets the CPU
+        // back at 2s: one second of scheduler latency on task1's track.
+        let v = parse(&to_chrome_json(&sample()).unwrap());
+        let runnable: Vec<&Value> = v["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["name"] == "runnable")
+            .collect();
+        assert_eq!(runnable.len(), 1);
+        assert_eq!(runnable[0]["pid"], 1);
+        assert_eq!(runnable[0]["ts"].as_f64(), Some(1_000_000.0));
+        assert_eq!(runnable[0]["dur"].as_f64(), Some(1_000_000.0));
+    }
+
+    #[test]
+    fn blocked_gaps_are_not_drawn_as_runnable() {
+        // task1 blocks (state 1) at 1s and runs again at 2s with no measured
+        // wait: that gap is sleep, not scheduler latency.
+        let d = dump_with(
+            vec![
+                ev(0, 0, 999, 1, 1),
+                ev(NS, 0, 1, 2, 1),
+                ev(2 * NS, 0, 2, 1, 1),
+            ],
+            3 * NS,
+        );
+        let v = parse(&to_chrome_json(&d).unwrap());
+        assert!(v["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["name"] != "runnable"));
+    }
+
+    #[test]
+    fn a_wait_starting_before_the_window_is_clipped_to_it() {
+        // task1's first slice reports a 5s run-queue wait, but the window
+        // starts at 0: the runnable slice must not start before it.
+        let mut first = ev(NS, 0, 999, 1, 1);
+        first.runq_ns = 3_000_000_000;
+        let d = dump_with(vec![first, ev(2 * NS, 0, 1, 2, 1)], 3 * NS);
+        let v = parse(&to_chrome_json(&d).unwrap());
+        let r = v["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "runnable")
+            .expect("a runnable slice for the measured wait");
+        assert_eq!(r["ts"].as_f64(), Some(0.0));
+        assert_eq!(r["dur"].as_f64(), Some(1_000_000.0));
     }
 
     #[test]
@@ -347,7 +431,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| e["ph"] == "X")
+            .filter(|e| e["ph"] == "X" && e["name"] == "on-cpu")
             .count();
         assert_eq!(n, 10);
         assert_eq!(v["otherData"]["blackbox"]["slicesDroppedForSize"], 40);
@@ -419,7 +503,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| e["ph"] == "X")
+            .filter(|e| e["ph"] == "X" && e["name"] == "on-cpu")
             .map(|e| e["dur"].as_f64().unwrap())
             .collect();
         assert_eq!(durs, vec![1.5, 0.75, 0.75]);
@@ -439,5 +523,20 @@ mod tests {
             .filter(|e| e["ph"] == "X" && e["pid"] == 0)
             .count();
         assert_eq!(idle, 0);
+    }
+
+    #[test]
+    fn measured_waits_are_attached_to_their_slice() {
+        let mut e = ev(10 * NS, 0, 999, 1, 1);
+        e.runq_ns = 1_500;
+        let d = dump_with(vec![e], 20 * NS);
+        let v: Value = serde_json::from_str(&to_chrome_json(&d).unwrap()).unwrap();
+        let slice = v["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "on-cpu")
+            .expect("an on-cpu slice");
+        assert_eq!(slice["args"]["runq_wait_us"].as_f64(), Some(1.5));
     }
 }

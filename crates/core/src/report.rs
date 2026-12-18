@@ -42,7 +42,8 @@ pub fn render_report_with(dump: &Dump, opts: ReportOptions) -> String {
     header(&mut out, dump);
     integrity(&mut out, dump, &slices);
     top_consumers(&mut out, &slices, opts);
-    longest_delays(&mut out, &gaps, opts);
+    runq_latency(&mut out, dump, opts);
+    longest_delays(&mut out, dump, &gaps, opts);
     busiest_blocked(&mut out, &gaps, opts);
     lifecycle_section(&mut out, dump, opts);
     if opts.per_cpu {
@@ -128,6 +129,23 @@ fn integrity(out: &mut String, dump: &Dump, slices: &[OnCpuSlice]) {
     if dump.window.truncated {
         kv(out, "window", "truncated to configured maximum");
     }
+    // The window spans both event streams. On a busy machine the event cap can
+    // leave a fraction of a second of switches next to many seconds of (rare)
+    // lifecycle events, and the analysis below only covers the former.
+    if let (Some(first), Some(last)) = (dump.events.first(), dump.events.last()) {
+        let covered = last.ts_ns.saturating_sub(first.ts_ns);
+        if covered < dump.window.span_ns / 10 * 9 {
+            kv(
+                out,
+                "switch history",
+                &format!(
+                    "only {:.3}s of the {:.3}s window has context switches",
+                    ns_to_s(covered),
+                    ns_to_s(dump.window.span_ns)
+                ),
+            );
+        }
+    }
     if dump.events.is_empty() {
         kv(out, "note", "no events were retained in this window");
     }
@@ -187,12 +205,133 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions) {
     out.push('\n');
 }
 
-fn longest_delays(out: &mut String, gaps: &[TaskGap], opts: ReportOptions) {
+/// Run-queue latency as measured in BPF: for every switch-in, how long the
+/// task had been runnable. This is the distribution `runqlat` shows, and the
+/// one number that answers "was the box starved for CPU?".
+fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
+    if dump.events.is_empty() {
+        return;
+    }
+    rule(out, "run-queue latency");
+    if !dump.runq_measured {
+        out.push_str(
+            "  not measured: this trace was recorded without the wakeup tracepoints\n  \
+             (an older BPF object), so woken tasks' waits count as blocked time below\n\n",
+        );
+        return;
+    }
+
+    let mut waits: Vec<u64> = Vec::new();
+    // pid -> (comm, total, count, max)
+    let mut per_task: HashMap<u32, (String, u64, u64, u64)> = HashMap::new();
+    for e in &dump.events {
+        if e.runq_ns == crate::event::RUNQ_UNKNOWN || e.next_pid == crate::event::IDLE_PID {
+            continue;
+        }
+        let w = u64::from(e.runq_ns);
+        waits.push(w);
+        let t = per_task
+            .entry(e.next_pid)
+            .or_insert_with(|| (e.next_comm.clone(), 0, 0, 0));
+        t.1 += w;
+        t.2 += 1;
+        t.3 = t.3.max(w);
+    }
+    if waits.is_empty() {
+        out.push_str("  no switch-ins with a measured wait in this window\n\n");
+        return;
+    }
+    waits.sort_unstable();
+
+    out.push_str(&format!(
+        "  time from wakeup or preemption until running, {} switch-ins measured\n\n",
+        waits.len()
+    ));
+    let max = *waits.last().expect("non-empty");
+    out.push_str(&format!(
+        "  p50 {:>8}   p90 {:>8}   p99 {:>8}   max {}\n\n",
+        fmt_wait(percentile(&waits, 50.0)),
+        fmt_wait(percentile(&waits, 90.0)),
+        fmt_wait(percentile(&waits, 99.0)),
+        fmt_wait(max),
+    ));
+
+    // Decade buckets: the shape (a fat tail past 1ms) matters more here than
+    // resolution, and six rows fit any terminal.
+    const BUCKETS: [(u64, &str); 6] = [
+        (10_000, "< 10us"),
+        (100_000, "10-100us"),
+        (1_000_000, "100us-1ms"),
+        (10_000_000, "1-10ms"),
+        (100_000_000, "10-100ms"),
+        (u64::MAX, ">= 100ms"),
+    ];
+    let mut counts = [0u64; BUCKETS.len()];
+    for w in &waits {
+        let i = BUCKETS
+            .iter()
+            .position(|(limit, _)| w < limit)
+            .unwrap_or(BUCKETS.len() - 1);
+        counts[i] += 1;
+    }
+    let peak = counts.iter().copied().max().unwrap_or(1).max(1);
+    for ((_, label), n) in BUCKETS.iter().zip(counts) {
+        // Any non-empty bucket gets at least one mark, so a rare tail is
+        // never drawn as nothing.
+        let width = if n == 0 {
+            0
+        } else {
+            ((n * 30).div_ceil(peak)).max(1) as usize
+        };
+        out.push_str(&format!("  {label:>10}  {:<30} {n}\n", "#".repeat(width)));
+    }
+    out.push('\n');
+
+    out.push_str("  most time waiting for a cpu\n\n");
+    let mut rows: Vec<(u32, (String, u64, u64, u64))> = per_task.into_iter().collect();
+    rows.sort_by_key(|(pid, t)| (Reverse(t.1), *pid));
+    for (pid, (comm, total, count, worst)) in rows.iter().take(opts.top) {
+        out.push_str(&format!(
+            "  {:>10}  pid {pid:<8} {comm}  ({count} waits, worst {})\n",
+            fmt_dur(*total),
+            fmt_dur(*worst)
+        ));
+    }
+    if rows.len() > opts.top {
+        out.push_str(&format!("  ... and {} more\n", rows.len() - opts.top));
+    }
+    out.push('\n');
+}
+
+/// Nearest-rank percentile of an ascending, non-empty slice.
+/// A run-queue wait for display. The BPF side saturates waits at `u32::MAX`
+/// ns (about 4.29 s), so any statistic that lands on that value is a lower
+/// bound and says so with `>=`, whichever percentile it is.
+fn fmt_wait(ns: u64) -> String {
+    if ns >= u64::from(crate::event::RUNQ_SATURATED) {
+        format!(">={}", fmt_dur(ns))
+    } else {
+        fmt_dur(ns)
+    }
+}
+
+fn percentile(sorted: &[u64], pct: f64) -> u64 {
+    let rank = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+fn longest_delays(out: &mut String, dump: &Dump, gaps: &[TaskGap], opts: ReportOptions) {
     rule(out, "longest scheduler delays");
-    out.push_str("  time a runnable task spent waiting for a cpu\n\n");
+    if dump.runq_measured {
+        out.push_str(
+            "  time a runnable task spent waiting for a cpu, after a wakeup or preemption\n\n",
+        );
+    } else {
+        out.push_str("  time a preempted task spent waiting to get its cpu back\n\n");
+    }
     let runnable: Vec<&TaskGap> = gaps.iter().filter(|g| g.runnable).collect();
     if runnable.is_empty() {
-        out.push_str("  none: no task was preempted while runnable\n\n");
+        out.push_str("  none: no runnable task waited for a cpu\n\n");
         return;
     }
     for g in runnable.iter().take(opts.top) {
@@ -398,6 +537,7 @@ mod tests {
             prev_state: state,
             next_pid: next,
             next_comm: format!("task{next}"),
+            runq_ns: 0,
         }
     }
 
@@ -432,6 +572,20 @@ mod tests {
             ],
             14 * NS,
         )
+    }
+
+    #[test]
+    fn says_when_switch_history_covers_only_part_of_the_window() {
+        // Switches in the last second of a 10s window that lifecycle events
+        // stretched: the header alone would suggest 10s of scheduling data.
+        let d = dump(
+            vec![ev(9 * NS, 0, 1, 2, 0), ev(10 * NS, 0, 2, 1, 0)],
+            10 * NS,
+        );
+        let r = render_report(&d);
+        assert!(r.contains("only 1.000s of the 10.000s window"), "{r}");
+        // Nothing to warn about when switches span the window.
+        assert!(!render_report(&sample()).contains("switch history"));
     }
 
     #[test]
@@ -687,5 +841,75 @@ mod tests {
     fn an_empty_dump_does_not_claim_to_cover_the_boot_instant() {
         let r = render_report(&dump(Vec::new(), 0));
         assert!(!r.contains("covering"), "got: {r}");
+    }
+
+    /// task2 sleeps from 11s; it is woken and then waits 500ms for a cpu,
+    /// getting it back at 13s. Run-queue waits are measured.
+    fn measured() -> Dump {
+        let mut wake = ev(13 * NS, 0, 3, 2, 0);
+        wake.runq_ns = 500_000_000;
+        let mut d = dump(
+            vec![
+                ev(0, 0, 999, 1, 1),
+                ev(9 * NS, 0, 1, 2, 0),
+                ev(11 * NS, 0, 2, 3, 1),
+                wake,
+                ev(14 * NS, 0, 2, 1, 0),
+            ],
+            15 * NS,
+        );
+        d.events[1].runq_ns = 20_000;
+        d.runq_measured = true;
+        d
+    }
+
+    #[test]
+    fn unmeasured_traces_say_so_instead_of_guessing() {
+        let r = render_report(&sample());
+        let rq = section(&r, "run-queue latency", "longest scheduler delays");
+        assert!(rq.contains("not measured"), "got: {rq}");
+    }
+
+    #[test]
+    fn measured_traces_show_percentiles_and_who_waited() {
+        let r = render_report(&measured());
+        let rq = section(&r, "run-queue latency", "longest scheduler delays");
+        assert!(rq.contains("2 switch-ins measured"), "got: {rq}");
+        assert!(rq.contains("p99"), "got: {rq}");
+        assert!(rq.contains("max 500.0ms"), "got: {rq}");
+        let top = rq
+            .lines()
+            .skip_while(|l| !l.contains("most time waiting"))
+            .find(|l| l.contains("pid "))
+            .expect("a waiting task row");
+        assert!(top.contains("task2"), "got: {top}");
+        assert!(top.contains("2 waits, worst 500.0ms"), "got: {top}");
+    }
+
+    #[test]
+    fn a_woken_tasks_wait_is_a_delay_not_blocked_time() {
+        let r = render_report(&measured());
+        let delays = section(&r, "longest scheduler delays", "most blocked time");
+        assert!(delays.contains("500.0ms  pid 2"), "got: {delays}");
+        let blocked = section(&r, "most blocked time", "process lifecycle");
+        // 11s..13s off cpu, of which the last 500ms was run-queue wait.
+        assert!(blocked.contains("1.50s  pid 2"), "got: {blocked}");
+    }
+
+    #[test]
+    fn saturated_waits_are_marked_as_lower_bounds() {
+        let cap = u64::from(crate::event::RUNQ_SATURATED);
+        assert!(fmt_wait(cap).starts_with(">="));
+        assert!(!fmt_wait(cap - 1).starts_with(">="));
+        assert!(!fmt_wait(1_000).starts_with(">="));
+    }
+
+    #[test]
+    fn percentile_uses_nearest_rank() {
+        let v: Vec<u64> = (1..=100).collect();
+        assert_eq!(percentile(&v, 50.0), 50);
+        assert_eq!(percentile(&v, 99.0), 99);
+        assert_eq!(percentile(&v, 100.0), 100);
+        assert_eq!(percentile(&[7], 50.0), 7);
     }
 }

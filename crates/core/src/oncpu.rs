@@ -15,6 +15,12 @@
 //! a task that was still `TASK_RUNNING` when it lost the CPU owed the CPU time
 //! it did not get, while a task in an interruptible sleep was waiting on
 //! something else.
+//!
+//! That `prev_state` test alone only sees latency that *started* with a
+//! preemption. A task that slept and was woken also waits for a CPU, and from
+//! switches alone that wait is indistinguishable from the sleep before it.
+//! When the BPF object measures it (`SchedSwitch::runq_ns`, from the wakeup
+//! tracepoints), the tail of a blocked gap is split off as runnable time.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -32,6 +38,10 @@ pub struct OnCpuSlice {
     /// `prev_state` observed when this task was switched out, if the slice was
     /// closed by a real switch. `None` for the trailing still-running slice.
     pub end_state: Option<i64>,
+    /// Run-queue wait measured in BPF for the switch that started this
+    /// slice: how long the task was runnable before it got the CPU. `None`
+    /// when unmeasured (older object, or the enqueue predates the trace).
+    pub runq_ns: Option<u64>,
 }
 
 impl OnCpuSlice {
@@ -87,13 +97,14 @@ pub fn reconstruct(events: &[SchedSwitch], window_end_ns: u64) -> Vec<OnCpuSlice
 
     let mut out = Vec::new();
     for (cpu, evs) in by_cpu {
-        // The task currently occupying this CPU, and since when.
-        let mut current: Option<(u32, String, u64)> = None;
+        // The task currently occupying this CPU, since when, and how long it
+        // waited on the run queue before getting it.
+        let mut current: Option<(u32, String, u64, Option<u64>)> = None;
         let mut prev_slice: Option<OnCpuSlice> = None;
 
         for ev in evs {
             // Close whatever was running on this CPU at the moment of the switch.
-            if let Some((pid, comm, start)) = current.take() {
+            if let Some((pid, comm, start, runq_ns)) = current.take() {
                 if start <= ev.ts_ns {
                     push_slice(
                         &mut out,
@@ -105,17 +116,23 @@ pub fn reconstruct(events: &[SchedSwitch], window_end_ns: u64) -> Vec<OnCpuSlice
                             start_ns: start,
                             end_ns: ev.ts_ns,
                             end_state: Some(ev.prev_state),
+                            runq_ns,
                         },
                     );
                 }
                 // start > ev.ts_ns means out-of-order delivery within a CPU;
                 // dropping the interval is better than inventing a negative one.
             }
-            current = Some((ev.next_pid, ev.next_comm_str().to_owned(), ev.ts_ns));
+            current = Some((
+                ev.next_pid,
+                ev.next_comm_str().to_owned(),
+                ev.ts_ns,
+                ev.runq_wait_ns(),
+            ));
         }
 
         // The trailing task was never switched out: close it at the window edge.
-        if let Some((pid, comm, start)) = current {
+        if let Some((pid, comm, start, runq_ns)) = current {
             let end = window_end_ns.max(start);
             push_slice(
                 &mut out,
@@ -127,6 +144,7 @@ pub fn reconstruct(events: &[SchedSwitch], window_end_ns: u64) -> Vec<OnCpuSlice
                     start_ns: start,
                     end_ns: end,
                     end_state: None,
+                    runq_ns,
                 },
             );
         }
@@ -172,6 +190,13 @@ fn push_slice(out: &mut Vec<OnCpuSlice>, prev: &mut Option<OnCpuSlice>, slice: O
 /// otherwise. Sorting by start makes each task's intervals a proper sequence, so
 /// only genuine gaps are emitted rather than overlaps.
 ///
+/// When the slice that ends a blocked gap carries a measured run-queue wait,
+/// the gap is split: the task slept until its wakeup, then waited for a CPU.
+/// The second part is scheduler latency and is emitted as a runnable gap.
+/// A task's first slice in the window gets a runnable gap for its wait too,
+/// since the wakeup that preceded it was measured even though the sleep
+/// before it was not.
+///
 /// The idle task is skipped: pid 0 runs on every CPU at once, so "gaps"
 /// between its slices on different CPUs are artefacts, and an idle CPU
 /// waiting for work is not scheduler latency.
@@ -186,6 +211,22 @@ pub fn gaps(slices: &[OnCpuSlice]) -> Vec<TaskGap> {
         v.sort_by_key(|s| s.start_ns);
         let Some(&first) = v.first() else { continue };
         let comm = first.comm.clone();
+        let gap = |start_ns: u64, end_ns: u64, runnable: bool| TaskGap {
+            pid,
+            comm: comm.clone(),
+            start_ns,
+            end_ns,
+            runnable,
+        };
+
+        if let Some(wait) = first.runq_ns.filter(|w| *w > 0) {
+            out.push(gap(
+                first.start_ns.saturating_sub(wait),
+                first.start_ns,
+                true,
+            ));
+        }
+
         // Compare against the latest-ending slice so far, not just the
         // previous one: a slice that overlaps (clock skew across CPUs during
         // a migration) must not hide behind a shorter neighbour and open a
@@ -193,13 +234,23 @@ pub fn gaps(slices: &[OnCpuSlice]) -> Vec<TaskGap> {
         let mut latest = first;
         for &b in &v[1..] {
             if b.start_ns > latest.end_ns {
-                out.push(TaskGap {
-                    pid,
-                    comm: comm.clone(),
-                    start_ns: latest.end_ns,
-                    end_ns: b.start_ns,
-                    runnable: latest.was_preempted(),
-                });
+                let (start, end) = (latest.end_ns, b.start_ns);
+                if latest.was_preempted() {
+                    out.push(gap(start, end, true));
+                } else {
+                    // Blocked, then (if measured) runnable for the tail. The
+                    // wait cannot exceed the gap; if it reads longer (clock
+                    // skew, or a wakeup racing the switch-out), the whole gap
+                    // was spent runnable.
+                    let wait = b.runq_ns.unwrap_or(0).min(end - start);
+                    let woken_at = end - wait;
+                    if woken_at > start {
+                        out.push(gap(start, woken_at, false));
+                    }
+                    if wait > 0 {
+                        out.push(gap(woken_at, end, true));
+                    }
+                }
             }
             if b.end_ns >= latest.end_ns {
                 latest = b;
@@ -392,6 +443,7 @@ mod tests {
                 start_ns: 0,
                 end_ns: 10,
                 end_state: Some(0),
+                runq_ns: None,
             },
             OnCpuSlice {
                 pid: 1,
@@ -400,6 +452,7 @@ mod tests {
                 start_ns: 5,
                 end_ns: 20,
                 end_state: Some(0),
+                runq_ns: None,
             },
         ];
         assert!(gaps(&slices).is_empty());
@@ -413,6 +466,7 @@ mod tests {
             start_ns,
             end_ns,
             end_state: Some(state),
+            runq_ns: None,
         }
     }
 
@@ -466,5 +520,80 @@ mod tests {
             slice(1, 1, 50, 120, 0),
         ];
         assert!(gaps(&slices).is_empty());
+    }
+
+    fn ev_runq(ts: u64, cpu: u32, prev: u32, next: u32, state: i64, runq: u32) -> SchedSwitch {
+        ev(ts, cpu, prev, next, state).with_runq(runq)
+    }
+
+    #[test]
+    fn woken_task_wait_is_split_out_of_blocked_time() {
+        // Task 1 sleeps at 10s and is switched back in at 14s, having waited
+        // 1s on the run queue after its wakeup. Without the measurement all
+        // 4s read as blocked; with it, 3s blocked + 1s scheduler latency.
+        let events = vec![
+            ev(0, 0, 999, 1, 1),
+            ev(10 * NS, 0, 1, 2, 1),
+            ev_runq(14 * NS, 0, 2, 1, 0, NS as u32),
+        ];
+        let g = gaps(&reconstruct(&events, 15 * NS));
+        let mine: Vec<&TaskGap> = g.iter().filter(|x| x.pid == 1).collect();
+        assert_eq!(mine.len(), 2, "{mine:?}");
+        let blocked = mine.iter().find(|x| !x.runnable).expect("blocked part");
+        let waiting = mine.iter().find(|x| x.runnable).expect("runnable part");
+        assert_eq!((blocked.start_ns, blocked.end_ns), (10 * NS, 13 * NS));
+        assert_eq!((waiting.start_ns, waiting.end_ns), (13 * NS, 14 * NS));
+    }
+
+    #[test]
+    fn unmeasured_blocked_gap_stays_whole() {
+        let events = vec![
+            ev(0, 0, 999, 1, 1),
+            ev(10 * NS, 0, 1, 2, 1),
+            ev(14 * NS, 0, 2, 1, 0),
+        ];
+        let g = gaps(&reconstruct(&events, 15 * NS));
+        let mine: Vec<&TaskGap> = g.iter().filter(|x| x.pid == 1).collect();
+        assert_eq!(mine.len(), 1);
+        assert!(!mine[0].runnable);
+        assert_eq!(mine[0].duration_ns(), 4 * NS);
+    }
+
+    #[test]
+    fn a_wait_longer_than_the_gap_makes_the_whole_gap_runnable() {
+        let events = vec![
+            ev(0, 0, 999, 1, 1),
+            ev(10 * NS, 0, 1, 2, 1),
+            ev_runq(11 * NS, 0, 2, 1, 0, (3 * NS) as u32),
+        ];
+        let g = gaps(&reconstruct(&events, 12 * NS));
+        let mine: Vec<&TaskGap> = g.iter().filter(|x| x.pid == 1).collect();
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        assert!(mine[0].runnable);
+        assert_eq!(mine[0].duration_ns(), NS);
+    }
+
+    #[test]
+    fn first_slice_in_window_reports_its_measured_wait() {
+        // The wakeup preceded the first switch-in we saw; the wait is still
+        // real latency even though the sleep before it is outside the trace.
+        let events = vec![ev_runq(5 * NS, 0, 999, 1, 1, 2_000_000)];
+        let g = gaps(&reconstruct(&events, 6 * NS));
+        assert_eq!(g.len(), 1);
+        assert!(g[0].runnable);
+        assert_eq!((g[0].start_ns, g[0].end_ns), (5 * NS - 2_000_000, 5 * NS));
+    }
+
+    #[test]
+    fn merged_slices_keep_the_wait_of_the_first_fragment() {
+        let events = vec![
+            ev_runq(0, 0, 999, 1, 1, 7),
+            ev(10 * NS, 0, 1, 2, 0),
+            ev(10 * NS, 0, 2, 1, 0),
+            ev(20 * NS, 0, 1, 3, 0),
+        ];
+        let s = reconstruct(&events, 21 * NS);
+        assert_eq!(s[0].pid, 1);
+        assert_eq!(s[0].runq_ns, Some(7));
     }
 }

@@ -1,8 +1,8 @@
 //! The bounded, continuously-drained history window.
 //!
 //! This lives in userspace, not in BPF, and that is the central design decision
-//! of the project. A BPF ring buffer cannot keep history: it overwrites with the
-//! newest events and drops the oldest unread ones. So the ring buffer is only
+//! of the project. A BPF ring buffer cannot keep history: records leave it once
+//! read, and when it is full new records are rejected, not queued. So the ring buffer is only
 //! ever used as a lock-free transport from the kernel, and the actual "last N
 //! seconds" window is this structure, refilled continuously by the daemon.
 //!
