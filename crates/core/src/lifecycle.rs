@@ -23,6 +23,7 @@
 //!   name       [u8;16]  48   (fork: child comm; exec: path; exit: empty)
 //! ```
 
+use crate::event::printable;
 use std::collections::VecDeque;
 use std::mem::offset_of;
 
@@ -154,24 +155,24 @@ impl LifecycleEvent {
                 } else {
                     format!(
                         "fork:  {} (pid {}) -> {} (pid {})",
-                        or_unknown(&self.comm),
+                        printable(or_unknown(&self.comm)),
                         self.pid,
-                        self.name,
+                        printable(&self.name),
                         self.peer_pid
                     )
                 }
             }
             LifecycleKind::Exec => {
                 let what = if self.name.is_empty() {
-                    or_unknown(&self.comm)
+                    printable(or_unknown(&self.comm))
                 } else {
-                    &self.name
+                    printable(&self.name)
                 };
                 format!("exec:  {} (pid {})", what, self.pid)
             }
             LifecycleKind::Exit => format!(
                 "exit:  {} (pid {}, prio {})",
-                or_unknown(&self.comm),
+                printable(or_unknown(&self.comm)),
                 self.pid,
                 self.value
             ),
