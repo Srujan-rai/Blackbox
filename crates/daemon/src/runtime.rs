@@ -2,6 +2,7 @@ use blackbox_core::config::{Config, DumpConfig};
 use blackbox_core::dump::{Dump, DumpEvent, HostSnapshot, OverheadInfo, TriggerInfo};
 use blackbox_core::event::SchedSwitch;
 use blackbox_core::history::HistoryRing;
+use blackbox_core::latency::{LatencyFired, LatencyMonitor};
 use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRing};
 use blackbox_core::oom::{OomFired, OomMonitor};
 use blackbox_core::psi::{PressureMonitor, PsiSnapshot, TriggerFired};
@@ -31,6 +32,7 @@ pub struct Runtime {
     lifecycle: LifecycleRing,
     monitor: PressureMonitor,
     oom: OomMonitor,
+    latency: LatencyMonitor,
     config: Config,
     last_trigger_reason: Option<String>,
     last_trigger_time: Option<u64>, // unix ns
@@ -150,6 +152,7 @@ impl Runtime {
         let proc_root = PathBuf::from("/proc");
         let host_snapshot = collect_host(&proc_root);
         let oom = OomMonitor::new(config.pressure.triggers.oom.enabled);
+        let latency = LatencyMonitor::new(config.latency);
         // Lifecycle events are far rarer than sched_switch, so the same caps
         // are generous in practice while keeping the window identical.
         let lifecycle = LifecycleRing::new(config.history.max_events, config.history.max_seconds);
@@ -158,6 +161,7 @@ impl Runtime {
             lifecycle,
             monitor,
             oom,
+            latency,
             config,
             last_trigger_reason: None,
             last_trigger_time: None,
@@ -178,6 +182,21 @@ impl Runtime {
     /// Fold one `oom_kill` counter reading in; `Some` means a new kill happened.
     pub fn observe_oom(&mut self, total: u64) -> Option<OomFired> {
         self.oom.observe(total)
+    }
+
+    /// Add one switch to the history window and the latency sample.
+    pub fn record_switch(&mut self, event: SchedSwitch) {
+        self.latency.record(&event);
+        self.history.push(event);
+    }
+
+    /// Close the current latency sample; `Some` means the trigger fired.
+    pub fn observe_latency(&mut self) -> Option<LatencyFired> {
+        self.latency.observe()
+    }
+
+    pub fn latency_enabled(&self) -> bool {
+        self.latency.enabled()
     }
 
     pub fn oom_enabled(&self) -> bool {
@@ -547,6 +566,23 @@ mod tests {
         };
         let history = HistoryRing::new(100, 30);
         Runtime::new(history, PressureMonitor::new(vec![]), config)
+    }
+
+    #[test]
+    fn recorded_switches_feed_both_the_history_and_the_latency_trigger() {
+        let mut config = Config::default();
+        config.latency.enabled = true;
+        config.latency.p99_ms = 10;
+        config.latency.consecutive = 1;
+        let mut rt = Runtime::new(HistoryRing::default(), PressureMonitor::default(), config);
+        for i in 0..100 {
+            rt.record_switch(SchedSwitch::new(i, 0, 1, 2, 0, b"a", b"b").with_runq(20_000_000));
+        }
+        assert_eq!(rt.history().len(), 100);
+        let fired = rt.observe_latency().expect("p99 is 20ms, limit 10ms");
+        let dump = rt.build_dump(&fired.reason(), Some(&fired.describe()));
+        assert_eq!(dump.trigger.reason, "runq_latency");
+        assert!(dump.trigger.detail.contains("p99 >= 10ms"));
     }
 
     #[test]

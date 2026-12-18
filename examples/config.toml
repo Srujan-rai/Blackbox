@@ -20,6 +20,18 @@ io = { enabled = true, threshold_pct = 20.0, consecutive = 4 }
 # /proc/vmstat fires a dump.
 oom = { enabled = true }
 
+[latency]
+# Dump when the p99 run-queue wait (runnable, but no CPU free) reaches p99_ms.
+# Catches scheduling delay that PSI averages out. Off by default because the
+# right limit depends on the workload; `blackbox report` shows your normal p99.
+enabled = false
+p99_ms = 50
+# Samples in a row over the limit to fire, and under it to re-arm. One sample
+# is one poll (pressure.poll_interval_ms), or more on a quiet machine.
+consecutive = 4
+# Waits needed before a sample is judged
+min_samples = 100
+
 [dump]
 # Where to write dump files
 dir = "/var/lib/blackbox/dumps"

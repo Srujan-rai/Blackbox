@@ -117,16 +117,23 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             return;
         }
     };
-    {
+    let latency_enabled = {
         let mut rt = lock_runtime(&runtime);
         rt.set_bpf_status(true, None);
         rt.set_runq_measured(runq);
-    }
+        rt.latency_enabled()
+    };
     if !runq {
         eprintln!(
             "blackboxd: run-queue latency not measured ({} predates it, or the wakeup \
              tracepoints are unavailable); delays cover preempted tasks only",
             object.display()
+        );
+    }
+    if latency_enabled && !runq {
+        eprintln!(
+            "blackboxd: [latency] is enabled but run-queue latency is not measured; \
+             that trigger will never fire"
         );
     }
     if drops.is_none() {
@@ -245,7 +252,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         lifecycle_collected += lifecycle_batch.len() as u64;
         let mut rt = lock_runtime(&runtime);
         for event in batch {
-            rt.history_mut().push(event);
+            rt.record_switch(event);
         }
         for event in lifecycle_batch {
             rt.lifecycle_mut().push(event);
@@ -271,9 +278,13 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
 pub fn run_triggers(runtime: SharedRuntime) {
     // Read once: the config is immutable for the daemon's lifetime (no
     // reload), and holding the lock just for this would be pointless.
-    let (poll_interval_ms, oom_enabled) = {
+    let (poll_interval_ms, oom_enabled, latency_enabled) = {
         let rt = lock_runtime(&runtime);
-        (rt.config().pressure.poll_interval_ms, rt.oom_enabled())
+        (
+            rt.config().pressure.poll_interval_ms,
+            rt.oom_enabled(),
+            rt.latency_enabled(),
+        )
     };
     let poll_interval = Duration::from_millis(poll_interval_ms);
     eprintln!(
@@ -362,6 +373,24 @@ pub fn run_triggers(runtime: SharedRuntime) {
                         );
                     }
                     oom_broken = Some(err.to_string());
+                }
+            }
+        }
+
+        // Fed by the collector, so without BPF there are no waits and this
+        // never fires. Bound with `let` first: `dump_now` takes the lock again.
+        if latency_enabled {
+            let fired = lock_runtime(&runtime).observe_latency();
+            if let Some(fired) = fired {
+                let detail = fired.describe();
+                match dump_now(&runtime, &fired.reason(), Some(&detail), None) {
+                    Ok(path) => eprintln!(
+                        "blackboxd: latency trigger fired ({detail}), wrote {}",
+                        path.display()
+                    ),
+                    Err(err) => {
+                        eprintln!("blackboxd: latency trigger fired but the dump failed: {err:#}")
+                    }
                 }
             }
         }
