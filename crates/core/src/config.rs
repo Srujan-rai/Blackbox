@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::history::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_SECONDS};
+use crate::latency::{LatencyConfig, MAX_P99_MS};
 use crate::psi::{AvgWindow, PressureTrigger, Resource};
 
 /// Default configuration file location.
@@ -34,6 +35,7 @@ pub const DEFAULT_BPF_OBJECT_PATHS: &[&str] = &[
 pub struct Config {
     pub history: HistoryConfig,
     pub pressure: PressureConfig,
+    pub latency: LatencyConfig,
     pub dump: DumpConfig,
     pub bpf: BpfConfig,
     pub ipc: IpcConfig,
@@ -410,6 +412,19 @@ impl Config {
                 )));
             }
         }
+        // Checked even when disabled, so flipping `enabled` later cannot
+        // surface an old mistake.
+        if !(1..=MAX_P99_MS).contains(&self.latency.p99_ms) {
+            return Err(ConfigError::Invalid(format!(
+                "latency.p99_ms {} outside 1..={MAX_P99_MS} (recorded waits saturate at 4.29s)",
+                self.latency.p99_ms
+            )));
+        }
+        if self.latency.consecutive == 0 || self.latency.min_samples == 0 {
+            return Err(ConfigError::Invalid(
+                "latency.consecutive and latency.min_samples must be at least 1".into(),
+            ));
+        }
         // An explicitly named BPF object that is missing is a config mistake
         // (typo, stale path), and a daemon quietly collecting nothing would be
         // the worst way to discover it — the same reasoning as
@@ -452,6 +467,32 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_trigger_is_off_by_default_and_configurable() {
+        assert!(!Config::default().latency.enabled);
+        let c = Config::from_toml("[latency]\nenabled = true\np99_ms = 20\n").unwrap();
+        assert!(c.latency.enabled);
+        assert_eq!(c.latency.p99_ms, 20);
+        assert_eq!(c.latency.consecutive, LatencyConfig::default().consecutive);
+        assert!(c.validate().is_ok());
+        assert!(Config::from_toml("[latency]\np99 = 20\n").is_err());
+    }
+
+    #[test]
+    fn latency_limits_that_could_never_work_are_rejected() {
+        for bad in [
+            "p99_ms = 0",
+            "p99_ms = 4295",
+            "consecutive = 0",
+            "min_samples = 0",
+        ] {
+            let c = Config::from_toml(&format!("[latency]\n{bad}\n")).unwrap();
+            assert!(c.validate().is_err(), "{bad} should be rejected");
+        }
+        let c = Config::from_toml("[latency]\np99_ms = 4294\n").unwrap();
+        assert!(c.validate().is_ok());
+    }
 
     #[test]
     fn defaults_are_valid() {
