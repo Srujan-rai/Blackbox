@@ -34,6 +34,12 @@ line-delimited JSON over a local Unix socket, one request per connection.
   owner, because the daemon writes that file with its own privileges.
 - To restrict even `status`, pre-create `/run/blackbox` with a stricter mode.
   The daemon never loosens a directory it did not create.
+- Requests are capped at 8 KiB and must arrive in full within 2 s, and the
+  response write has the same timeout. A client that sends an endless line or
+  trickles bytes is dropped instead of growing memory or holding the control
+  thread. Requests are still served one at a time, so a local user who keeps
+  reconnecting can delay other clients by up to 2 s per connection; this does
+  not affect recording, which runs on its own threads.
 
 ## Dumps at rest
 

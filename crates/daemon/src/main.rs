@@ -18,14 +18,14 @@
 //! in `blackbox status`, and the daemon continues in degraded mode.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use blackbox_core::config::{Config, BPF_OBJECT_ENV};
@@ -67,9 +67,69 @@ const PID_PATH: &str = "/run/blackbox/blackboxd.pid";
 /// Also the shutdown latency bound for the IPC thread.
 const ACCEPT_POLL_MS: u16 = 250;
 
-/// How long a client gets to send its one-line request. One-line requests
-/// answer in microseconds; a stalled client must not pin the IPC thread.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a client gets to send its whole one-line request, and to take the
+/// response. Real requests arrive in microseconds. This is a total deadline,
+/// not a per-read timeout: a client trickling one byte at a time must not pin
+/// the single IPC thread (and with it `status`, `dump` and `stop` for everyone).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Largest request accepted, newline included. The biggest real request is a
+/// `dump` with an absolute path (PATH_MAX is 4096), so this leaves headroom
+/// while stopping a client that never sends a newline from growing memory.
+const MAX_REQUEST_BYTES: usize = 8 * 1024;
+
+/// Why a request line could not be read.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadError {
+    TooLarge,
+    TimedOut,
+    Closed,
+    Io(std::io::ErrorKind),
+}
+
+/// Read one newline-terminated request from `stream`, at most `max` bytes,
+/// finishing before `deadline`. Bytes after the newline are ignored (clients
+/// send exactly one request per connection).
+fn read_request(stream: &UnixStream, max: usize, deadline: Instant) -> Result<String, ReadError> {
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ReadError::TimedOut);
+        }
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|e| ReadError::Io(e.kind()))?;
+        let n = match (&*stream).read(&mut chunk) {
+            Ok(0) => return Err(ReadError::Closed),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(ReadError::TimedOut)
+            }
+            Err(e) => return Err(ReadError::Io(e.kind())),
+        };
+        let take = &chunk[..n];
+        if let Some(nl) = take.iter().position(|&b| b == b'\n') {
+            if buf.len() + nl + 1 > max {
+                return Err(ReadError::TooLarge);
+            }
+            buf.extend_from_slice(&take[..nl]);
+            return String::from_utf8(buf)
+                .map_err(|_| ReadError::Io(std::io::ErrorKind::InvalidData));
+        }
+        if buf.len() + n >= max {
+            return Err(ReadError::TooLarge);
+        }
+        buf.extend_from_slice(take);
+    }
+}
 
 /// May `peer_uid` run a mutating request (`dump` / `stop`)?
 ///
@@ -91,11 +151,21 @@ fn handle_client(
     socket_path: &str,
     config_path: &str,
 ) -> anyhow::Result<()> {
-    let mut reader = BufReader::new(&stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return Ok(());
-    }
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let line = match read_request(&stream, MAX_REQUEST_BYTES, deadline) {
+        Ok(line) => line,
+        Err(ReadError::TooLarge) => {
+            // Say why, so a buggy client is debuggable; then hang up.
+            let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
+            let msg = serde_json::to_string(&Response::Error(format!(
+                "request larger than {MAX_REQUEST_BYTES} bytes"
+            )))?;
+            let _ = (&stream).write_all(msg.as_bytes());
+            let _ = (&stream).write_all(b"\n");
+            return Ok(());
+        }
+        Err(_) => return Ok(()),
+    };
     let req: Request = match serde_json::from_str(&line) {
         Ok(r) => r,
         Err(_) => return Ok(()),
@@ -199,6 +269,10 @@ fn handle_client(
     };
 
     let mut stream = stream;
+    // A client that never reads its answer must not pin the IPC thread either.
+    // Responses are small (a status is about 1 KiB), so this rarely matters,
+    // but a full socket buffer would otherwise block here forever.
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
     let data = serde_json::to_string(&resp)?;
     stream.write_all(data.as_bytes())?;
     stream.write_all(b"\n")?;
@@ -361,7 +435,6 @@ fn serve(listener: &UnixListener, runtime: &SharedRuntime, socket_path: &str, co
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
                 if let Err(err) = handle_client(stream, runtime, socket_path, config_path) {
                     // Dump failures are already reported over the socket;
                     // what is left here is a client that disconnected
@@ -463,6 +536,85 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn reads_one_request_line() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"{\"type\":\"status\"}\nignored").unwrap();
+        assert_eq!(
+            read_request(&a, 64, far()).unwrap(),
+            "{\"type\":\"status\"}"
+        );
+    }
+
+    #[test]
+    fn request_split_across_writes_is_joined() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || {
+            b.write_all(b"ab").unwrap();
+            thread::sleep(Duration::from_millis(20));
+            b.write_all(b"cd\n").unwrap();
+        });
+        assert_eq!(read_request(&a, 64, far()).unwrap(), "abcd");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_request_is_refused_without_buffering_it_all() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || {
+            // Never sends a newline; the writer just keeps going until the
+            // reader hangs up.
+            let junk = [b'x'; 4096];
+            while b.write_all(&junk).is_ok() {}
+        });
+        assert_eq!(read_request(&a, 8192, far()), Err(ReadError::TooLarge));
+        drop(a);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn line_exactly_at_the_limit_is_refused_and_one_under_is_accepted() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"1234567\n").unwrap();
+        assert_eq!(read_request(&a, 8, far()).unwrap(), "1234567");
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"12345678\n").unwrap();
+        assert_eq!(read_request(&a, 8, far()), Err(ReadError::TooLarge));
+    }
+
+    #[test]
+    fn trickling_client_hits_the_total_deadline() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || {
+            // One byte every 50 ms: each read succeeds, so only a total
+            // deadline (not a per-read timeout) can stop this.
+            for _ in 0..40 {
+                if b.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(300);
+        assert_eq!(read_request(&a, 8192, deadline), Err(ReadError::TimedOut));
+        assert!(start.elapsed() < Duration::from_millis(600));
+        drop(a);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn client_that_hangs_up_early_is_dropped_quietly() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"{\"type\"").unwrap();
+        drop(b);
+        assert_eq!(read_request(&a, 64, far()), Err(ReadError::Closed));
+    }
 
     #[test]
     fn no_output_path_is_always_fine() {
