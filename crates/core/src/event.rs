@@ -185,6 +185,34 @@ pub fn comm_to_str(bytes: &[u8; COMM_LEN]) -> &str {
     std::str::from_utf8(&bytes[..end]).unwrap_or("<non-utf8>")
 }
 
+/// Make an untrusted string safe to print on a terminal.
+///
+/// Task names are chosen by whoever owns the task (`prctl(PR_SET_NAME)`), so
+/// they can carry escape sequences that rewrite the screen, or a newline that
+/// forges a report line. Control characters, and invisible characters that
+/// reorder or hide text, are shown as Rust-style escapes. Dumps keep the
+/// original; only text output goes through this.
+pub(crate) fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    fn unsafe_char(c: char) -> bool {
+        c.is_control()
+            || matches!(c,
+                '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    }
+    if !s.contains(unsafe_char) {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if unsafe_char(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

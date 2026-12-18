@@ -5,6 +5,7 @@
 //! enough to trust, who was eating the CPU, and who was starved. Everything else
 //! is below the fold.
 
+use crate::event::printable;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -193,6 +194,7 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions) {
         pct_of(idle_ns)
     ));
     for (pid, comm, ns) in rows.iter().take(opts.top) {
+        let comm = printable(comm);
         out.push_str(&format!(
             "  {:6.2}%  {:>10}  pid {pid:<8} {comm}\n",
             pct_of(*ns),
@@ -291,6 +293,7 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
     let mut rows: Vec<(u32, (String, u64, u64, u64))> = per_task.into_iter().collect();
     rows.sort_by_key(|(pid, t)| (Reverse(t.1), *pid));
     for (pid, (comm, total, count, worst)) in rows.iter().take(opts.top) {
+        let comm = printable(comm);
         out.push_str(&format!(
             "  {:>10}  pid {pid:<8} {comm}  ({count} waits, worst {})\n",
             fmt_dur(*total),
@@ -339,7 +342,7 @@ fn longest_delays(out: &mut String, dump: &Dump, gaps: &[TaskGap], opts: ReportO
             "  {:>10}  pid {:<8} {}\n",
             fmt_dur(g.duration_ns()),
             g.pid,
-            g.comm
+            printable(&g.comm)
         ));
     }
     out.push('\n');
@@ -363,6 +366,7 @@ fn busiest_blocked(out: &mut String, gaps: &[TaskGap], opts: ReportOptions) {
         return;
     }
     for (pid, comm, ns) in rows.iter().take(opts.top) {
+        let comm = printable(comm);
         out.push_str(&format!(
             "  {:>10}  pid {:<8} {}\n",
             fmt_dur(*ns),
@@ -450,7 +454,7 @@ fn rule(out: &mut String, title: &str) {
 }
 
 fn kv(out: &mut String, k: &str, v: &str) {
-    out.push_str(&format!("  {k:<16} {v}\n"));
+    out.push_str(&format!("  {k:<16} {}\n", printable(v)));
 }
 
 /// Human-readable duration, switching unit so the number stays short.
@@ -572,6 +576,47 @@ mod tests {
             ],
             14 * NS,
         )
+    }
+
+    #[test]
+    fn hostile_names_cannot_drive_the_terminal_or_forge_lines() {
+        use crate::lifecycle::{LifecycleEvent, LifecycleKind};
+        // Any local user can name a task this with prctl(PR_SET_NAME), and the
+        // report is usually read from a root shell.
+        const EVIL: &str = "\x1b[2J\u{9b}\n\u{202e}x";
+        let mut d = sample();
+        for e in &mut d.events {
+            e.prev_comm = EVIL.into();
+            e.next_comm = EVIL.into();
+            e.runq_ns = 5_000;
+        }
+        d.trigger.detail = EVIL.into();
+        d.host.hostname = EVIL.into();
+        d.lifecycle = [
+            LifecycleKind::Fork,
+            LifecycleKind::Exec,
+            LifecycleKind::Exit,
+        ]
+        .into_iter()
+        .map(|kind| LifecycleEvent {
+            ts_ns: NS,
+            kind,
+            pid: 1,
+            peer_pid: 2,
+            value: 0,
+            comm: EVIL.into(),
+            name: EVIL.into(),
+        })
+        .collect();
+
+        let r = render_report(&d);
+        for c in ['\x1b', '\u{9b}', '\u{202e}'] {
+            assert!(!r.contains(c), "{c:?} reached the output:\n{r:?}");
+        }
+        let safe = EVIL.escape_default().to_string();
+        assert!(r.contains(&safe), "names stay recognisable:\n{r}");
+        // A raw newline would leave the rest of the name on a line of its own.
+        assert!(!r.lines().any(|l| l.starts_with("\\u{202e}x")), "{r}");
     }
 
     #[test]

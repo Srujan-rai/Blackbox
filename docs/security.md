@@ -41,6 +41,13 @@ line-delimited JSON over a local Unix socket, one request per connection.
   reconnecting can delay other clients by up to 2 s per connection; this does
   not affect recording, which runs on its own threads.
 
+## Names in reports are untrusted
+
+Any local user can name a process anything, including terminal escape
+sequences. `blackbox report` prints control and invisible characters as escapes
+such as `\u{1b}`. The dump file keeps the original names, so do not print it raw
+to a terminal.
+
 ## Dumps at rest
 
 Dumps in the dump directory are mode `0600`. Writes use a fresh `O_EXCL`
