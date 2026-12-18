@@ -14,9 +14,10 @@ program only does what has to happen on every context switch.
 
 ## Why the history window is in userspace
 
-A BPF ring buffer is a **transport**, not storage. It overwrites the oldest
-unread records and cannot answer "what happened 20 seconds ago". If the daemon
-is not draining it, old events are simply lost.
+A BPF ring buffer is a **transport**, not storage. Records leave it as soon as
+they are read, and when it is full new records are rejected (and counted in
+`DROPS`), so it cannot answer "what happened 20 seconds ago". If the daemon is
+not draining it, new events are simply lost.
 
 So the "last N seconds" window is a bounded `VecDeque<SchedSwitch>` in
 `blackbox-core`, continuously refilled by the collector thread and capped two
@@ -64,7 +65,9 @@ There is no on-disk history, and a crash loses the window.
 3. **Trigger-poller thread** — reads `/proc/pressure/{cpu,memory,io}` and the
    `oom_kill` counter in `/proc/vmstat` every `pressure.poll_interval_ms`, feeds
    a `PressureMonitor` (hysteresis) and an `OomMonitor` (discrete counter), and
-   asks the runtime to write a dump when either fires.
+   writes a dump when either fires. With `[latency]` enabled it also closes a
+   `LatencyMonitor` sample each poll; the collector fills that sample as it
+   pushes events, so the history is never rescanned.
 
 Every critical section is short (a batch push, a status copy, a dump write), so
 `status` never waits behind a ring-buffer drain. Both workers re-check a
@@ -108,6 +111,31 @@ pid 0 is the per-CPU idle task: every CPU has one, so it is "on CPU" in
 parallel and is excluded from rankings, latency and the Perfetto tracks, and
 reported as idle time instead.
 
+### Run-queue latency
+
+`prev_state` only sees waits that *start* with a preemption. A task that
+slept and was woken also waits for a CPU, and from switches alone that wait
+is indistinguishable from the sleep before it. So the BPF side measures it
+directly, the way `runqlat` does:
+
+- `sched_wakeup` and `sched_wakeup_new` store `pid -> now` in the `RUNQ` LRU
+  hash (no ring-buffer traffic), and so does `sched_switch` for an outgoing
+  task that is still runnable.
+- `sched_switch` takes the incoming task's entry, deletes it, and writes the
+  difference into the record's `runq_ns` (0 = unmeasured, saturated at
+  `u32::MAX`, about 4.29 s). `sched_process_exit` deletes the exiting pid's
+  entry so a recycled pid cannot inherit it.
+
+Userspace then splits a blocked gap: the task slept until `start - runq_ns`,
+then was runnable until `start`. A wait longer than the gap (cross-CPU clock
+skew) makes the whole gap runnable. The report adds a p50/p90/p99/max
+distribution and the tasks that waited longest in total.
+
+`runq_ns` sits where the record's trailing padding used to be, so an object
+built before it leaves those bytes undefined. The daemon only trusts the
+field when the object has the `RUNQ` map and both wakeup tracepoints
+attached; otherwise it zeroes it and the dump says `runq_measured: false`.
+
 This is why the CPU id is stamped in BPF: it is not in the tracepoint payload,
 and intervals cannot be rebuilt per CPU without it.
 
@@ -144,6 +172,10 @@ The same discipline applies to the second record, `Lifecycle`
   capped to 15 characters; a bogus offset yields an empty name, never a dropped
   event.
 - `sched_process_exit` — `comm` 8, `pid` 24, `prio` 28.
+- `sched_wakeup` / `sched_wakeup_new` (no record emitted, see run-queue
+  latency above) — only `pid` is read, at the offset the daemon parses from
+  `sched_wakeup`'s `format` into `WAKEUP_LAYOUT` (default 24, after an inline
+  `comm[16]`), for the same reason as fork.
 
 These come from the same `…/events/sched/*/format` files and were verified
 against a real kernel; they have been stable kernel ABI for the lifetime of the
