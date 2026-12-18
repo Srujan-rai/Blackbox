@@ -1,6 +1,6 @@
 [Unit]
 Description=Blackbox scheduler trace collector
-Documentation=https://github.com/blackbox-rs/blackbox
+Documentation=https://github.com/Srujan-rai/Blackbox
 After=local-fs.target
 
 [Service]
