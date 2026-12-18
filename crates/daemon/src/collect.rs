@@ -87,6 +87,19 @@ const DROP_REFRESH: Duration = Duration::from_secs(1);
 /// also the idle wakeup rate, so it stays small but need not be tiny.
 const IDLE_POLL_MS: u16 = 250;
 
+/// How long events are left to accumulate in the ring buffer between drains.
+///
+/// Without this the collector traces itself in a loop: blocking in `poll` is
+/// a `sched_switch`, that event makes the ring buffer readable, and the
+/// collector is woken to read the record of its own sleep. On an idle 8-CPU
+/// laptop that ran at about 247k sleeps/s, used 0.64 of a core, and flushed
+/// the whole history window every half second.
+///
+/// 10 ms caps it at about 100 wakeups/s. The 8 MiB `EVENTS` buffer holds
+/// about 116k records (64 bytes plus an 8-byte header), so it would take over
+/// 11M switches/s to fill it in that time.
+const COALESCE: Duration = Duration::from_millis(10);
+
 /// Events decoded before the runtime lock is taken to push them. Bounds how
 /// long the collector can spend outside the lock (and how much it can hold)
 /// even during a burst.
@@ -166,7 +179,16 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     let mut malformed: u64 = 0;
     let mut malformed_lifecycle: u64 = 0;
 
+    // Set when a drain stopped at its batch cap with records possibly left.
+    let mut backlog = false;
+
     while !stop_requested() {
+        // At the top of the loop, so no `continue` below can skip it. Skipped
+        // only to catch up on a backlog.
+        if !backlog {
+            thread::sleep(COALESCE);
+        }
+
         // Wait for data with a timeout so quiet systems still notice the stop
         // flag. aya's `RingBuf::next` is non-blocking with no blocking
         // variant, so poll(2) on the ring buffers' fds is the wait.
@@ -236,6 +258,8 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
                 }
             }
         }
+
+        backlog = batch.len() >= MAX_BATCH || lifecycle_batch.len() >= MAX_BATCH;
 
         if let Some(drops) = drops.as_ref() {
             if last_drop_read.elapsed() >= DROP_REFRESH {
