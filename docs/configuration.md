@@ -21,6 +21,12 @@ memory = { enabled = true, threshold_pct = 20.0, consecutive = 4 }
 io     = { enabled = true, threshold_pct = 20.0, consecutive = 4 }
 oom    = { enabled = true }
 
+[latency]
+enabled     = false       # dump on high run-queue latency
+p99_ms      = 50          # 1..=4294
+consecutive = 4
+min_samples = 100
+
 [dump]
 dir               = "/var/lib/blackbox/dumps"
 keep_last         = 10    # keep the newest N dumps; omit for unlimited
@@ -44,6 +50,25 @@ below the threshold. A sustained stall produces one dump, not one per sample.
 `oom` has no threshold or window: any advance of the kernel's `oom_kill`
 counter in `/proc/vmstat` fires it. The first reading after startup only sets
 the baseline, so a kill that happened before the daemon started never fires.
+
+Each PSI trigger also takes `window = "avg10" | "avg60" | "avg300"` (default
+`avg10`), the kernel average it compares against.
+
+`[latency]` fires when the p99 run-queue wait (time a runnable task spent
+waiting for a CPU) is at least `p99_ms`. It is off by default because the right
+limit depends on the workload; take a manual dump and read your normal p99 from
+the report first.
+
+- One sample covers one `pressure.poll_interval_ms`, or longer if fewer than
+  `min_samples` waits were seen in that time.
+- It needs `consecutive` samples over the limit to fire, and the same number
+  under it to re-arm. These samples are not smoothed like PSI, so a single
+  quiet one does not re-arm it.
+- It needs run-queue measurements. Without BPF, or with an object that does not
+  measure them, it never fires; the daemon logs that at startup.
+- A wait is counted when the task finally runs, so a task still stuck in the
+  queue does not count yet.
+- With `filter_pids` set, only the listed tasks' waits count.
 
 ## History window
 
@@ -76,6 +101,11 @@ kernel-side `FILTER` map before any tracepoint attaches.
 - The filter is fixed for the daemon's lifetime; restart to change it.
 - pid `0` (the idle task) is rejected: it sits on one side of most switches
   and would quietly turn the filter back into machine-wide tracing.
+- Entries are kernel **thread** ids. Listing a multi-threaded process's pid
+  traces its main thread only; list each thread id you care about.
+- Run-queue latency is measured only for listed tasks. The other side of a
+  kept switch has `runq_ns` 0 (unmeasured): its earlier switches and wakeups
+  were filtered out, so any wait computed for it would be wrong.
 
 The tracepoints still fire either way. What the filter removes is the ingest,
 decode and history cost, which is most of the daemon's CPU (see

@@ -38,27 +38,27 @@ $ blackbox dump -o incident.json && blackbox report incident.json
 
 top cpu consumers
 -----------------
-  cpu busy 65.3%, idle 34.7% of observed cpu time
+  cpu busy 1.3%, idle 98.7% of observed cpu time
 
-    5.97%     392.0ms  pid 2604087  bpf-collector
-    5.68%     373.3ms  pid 2591860  brave
-    3.37%     221.4ms  pid 2604305  xargs
+    0.15%     363.2ms  pid 7049     gnome-shell
+    0.12%     293.8ms  pid 9194     brave
+    0.10%     248.6ms  pid 722381   gnome-terminal-
+
+run-queue latency
+-----------------
+  time from wakeup or preemption until running, 44051 switch-ins measured
+
+  p50      3us   p90     24us   p99     54us   max 3.0ms
 
 longest scheduler delays
 ------------------------
-  time a runnable task spent waiting for a cpu
+  time a runnable task spent waiting for a cpu, after a wakeup or preemption
 
-       7.3ms  pid 2604340  sh
-       5.1ms  pid 2604337  sh
-       5.1ms  pid 2604353  xargs
-
-most blocked time
------------------
-     818.1ms  pid 2471680  kworker/1:0
-     816.0ms  pid 15       rcu_preempt
+       3.0ms  pid 2702309  kworker/6:2
+       3.0ms  pid 2536026  kworker/1:1
 ```
 
-<sub>Real output from <a href="scripts/demo.sh"><code>scripts/demo.sh</code></a> on kernel 7.0, trimmed. <code>bpf-collector</code> is Blackbox measuring itself.</sub>
+<sub>Real output from a lightly used 8-thread laptop on kernel 7.0, trimmed.</sub>
 
 ## Highlights
 
@@ -66,14 +66,18 @@ most blocked time
   `sched_switch` and fork/exec/exit events, with memory capped at 64 B per
   event.
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with
-  hysteresis (no dump storms), an OOM-kill trigger, or `blackbox dump` on
-  demand.
+  hysteresis (no dump storms), an OOM-kill trigger, an optional run-queue
+  latency trigger, or `blackbox dump` on demand.
 - **Answers the real question.** Separates *scheduler latency* (runnable but
   waiting for a CPU) from *blocked time* (sleeping or waiting on I/O), and
   ranks who was eating the CPU.
+- **True run-queue latency.** Measures wakeup and preemption to switch-in in
+  the kernel, `runqlat` style, and reports p50/p90/p99/max plus the tasks
+  that waited longest.
 - **Opens in Perfetto.** `blackbox report --perfetto` emits Chrome JSON that
   loads directly in [ui.perfetto.dev](https://ui.perfetto.dev/), with
-  per-task tracks and lifecycle markers.
+  per-task tracks, `runnable` slices where a task waited for a CPU, and
+  lifecycle markers.
 - **Honest about gaps.** Every dump records its own evictions and kernel-side
   ring-buffer drops, so a lossy trace says so instead of looking complete.
 - **Degrades, never dies.** No BTF, no privileges, no object? The daemon keeps
@@ -184,6 +188,8 @@ See [docs/configuration.md](docs/configuration.md) for every option.
 ```mermaid
 flowchart LR
     subgraph kernel["Kernel (eBPF)"]
+        WK["sched_wakeup"] --> RQ[("RUNQ<br/>pid to enqueue time")]
+        RQ --> SW
         SW["sched_switch"] --> RB1[("events ringbuf<br/>8 MiB")]
         LC["fork / exec / exit"] --> RB2[("lifecycle ringbuf<br/>512 KiB")]
     end
@@ -207,14 +213,16 @@ Two decisions shape everything else:
    continuously. The honest consequence: history exists only while
    `blackboxd` is running.
 2. **All the hard logic is plain, testable Rust.** The BPF side only stamps a
-   CPU id and copies fixed 64-byte records. Interval reconstruction, latency
+   CPU id, times run-queue waits and copies fixed 64-byte records. Interval reconstruction, latency
    classification, PSI hysteresis and reporting live in `blackbox-core`,
    which runs without privileges.
 
 On-CPU time is rebuilt per CPU from consecutive switches. The outgoing task's
 `prev_state` says why it left: preempted or yielded means it was still
-runnable (**scheduler latency**); anything else means it **blocked**. The
-idle task is counted as idle, not as a consumer.
+runnable (**scheduler latency**); anything else means it **blocked**. Wakeups
+are timestamped in BPF, so the wait between a blocked task's wakeup and its
+next turn on a CPU counts as latency too. The idle task is counted as idle,
+not as a consumer.
 
 More in [docs/architecture.md](docs/architecture.md).
 
@@ -225,9 +233,9 @@ switch rate, not CPU load.
 
 | Scenario (8-core host) | Cost |
 |---|---|
-| Compute-bound workload | essentially none |
-| Switch-heavy workload (400k switches/run) | ~0.6 to 1.7 µs per switch; daemon ~0.6 of one core |
-| Same, with a PID filter | daemon ~0.15% of one core; workload +1.5 to 4.7% |
+| Compute-bound workload | +0.2% (noise) |
+| Nothing but context switches (worst case) | +20%, about 0.2 µs per switch; daemon 2.2% of one core |
+| Light desktop use (~10k switches/s) | daemon 0.5% of one core |
 | Memory | ~55 MB RSS with BPF attached; history capped at `max_events x 64 B` |
 
 Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md).
