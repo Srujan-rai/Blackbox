@@ -12,6 +12,10 @@ pub const COMM_LEN: usize = 16;
 /// [`is_runnable_state`] for the full "still runnable" test.
 pub const TASK_RUNNING: i64 = 0;
 
+/// Linux reports uninterruptible sleep as D. This is a scheduling state,
+/// and on its own cannot establish which resource the task waited for.
+pub(crate) const TASK_UNINTERRUPTIBLE: i64 = 0x02;
+
 /// The bit the kernel reports in `prev_state` for an *involuntary* preemption.
 ///
 /// `__trace_sched_switch_state()` ignores the task state on preemption and

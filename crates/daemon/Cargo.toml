@@ -3,7 +3,8 @@ name = "blackboxd"
 description = "Userspace daemon that collects scheduler events and triggers dumps"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The Aya 0.14 dependency stack requires Rust 1.87.
+rust-version = "1.87"
 license.workspace = true
 repository.workspace = true
 

@@ -12,6 +12,7 @@ the machine it came from.
 | `host` | hostname, kernel release, boot id, uptime at dump time |
 | `clock_offset_ns` | `CLOCK_REALTIME - CLOCK_MONOTONIC`; add it to an event timestamp for wall-clock time |
 | `events` | the `sched_switch` records, with raw monotonic ns timestamps. `runq_ns` (schema 3, omitted when 0) is how long `next_pid` waited on a run queue before this switch |
+| `filter_pids` | Optional list of traced thread IDs. Older dumps lack this field even if recording used a filter. Readers assume unfiltered collection when it is absent. |
 | `runq_measured` | `true` when the recording object measured run-queue latency. `false` (or absent) means woken tasks' waits are folded into blocked time. New in schema 3 |
 | `lifecycle` | fork/exec/exit events with `kind`, `pid`, `peer_pid`, optional `value` (exit priority), `comm` and `name` (child comm on fork, executed path on exec). New in schema 2 |
 
@@ -29,6 +30,10 @@ When `runq_measured` is true, the time between a blocked task's wakeup and
 its next switch-in is also scheduler delay: it is split off the end of the
 blocked gap using the `runq_ns` of the switch that ended it.
 
+The blocked-time ranking shows the portion of each task's total that began
+with `prev_state = 2` (D state). This can help investigate I/O stalls.
+The scheduler alone cannot identify which resource caused a wait.
+
 pid `0` is the per-CPU idle task. It runs on every CPU at once, so reports
 count it as idle time instead of as a consumer or a delay.
 
@@ -36,7 +41,9 @@ count it as idle time instead of as a consumer or a delay.
 
 `blackbox report` validates the schema and event ordering before rendering.
 
-Kernel-side ring-buffer drops are counted by the BPF program itself (a per-CPU
-`DROPS` map, since aya's ring-buffer API does not expose overflows). A report
-with kernel drops says so loudly: totals in it are lower bounds. An object
-built before the `DROPS` map existed still loads, and its drops read `0`.
+Drops and evictions are cumulative since attachment. The reported switch
+drop rate is `dropped / (recorded + evicted + dropped)`. The report lists
+lifecycle losses separately. A dropped event can make the duration of an
+interval uncertain. Blackbox skips intervals where the outgoing PID differs
+from the task last seen arriving on that CPU. An older BPF object without
+the `DROPS` map reports zero drops.

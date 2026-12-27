@@ -196,12 +196,32 @@ impl Default for PressureConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PressureTriggers {
+    #[serde(deserialize_with = "deserialize_cpu")]
     pub cpu: TriggerTuning,
     pub memory: TriggerTuning,
     pub io: TriggerTuning,
     /// OOM is not a pressure level, so it has no threshold or window: it fires
     /// on the `oom_kill` counter in `/proc/vmstat` moving at all.
     pub oom: OomTuning,
+}
+
+// A partial CPU table must inherit the CPU threshold, even when it overrides
+// only e.g. `consecutive`. TriggerTuning's generic default is for memory/I/O.
+fn deserialize_cpu<'de, D: serde::Deserializer<'de>>(de: D) -> Result<TriggerTuning, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CpuTuning {
+        threshold_pct: Option<f64>,
+        #[serde(flatten)]
+        rest: TriggerTuning,
+    }
+    let cpu = CpuTuning::deserialize(de)?;
+    Ok(TriggerTuning {
+        threshold_pct: cpu
+            .threshold_pct
+            .unwrap_or_else(|| TriggerTuning::with_defaults(Resource::Cpu).threshold_pct),
+        ..cpu.rest
+    })
 }
 
 impl PressureTriggers {
@@ -364,13 +384,24 @@ impl Config {
 
     /// Load from disk.
     ///
-    /// A missing file at the default location is not an error: the daemon is
-    /// usable with no configuration at all. A malformed file always is.
+    /// Only an absent default config is optional. Propagate other IO errors
+    /// so a typo in --config never silently changes the recording scope.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e)
+                if path == Path::new(DEFAULT_CONFIG_PATH)
+                    && e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(Self::default())
+            }
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })
+            }
+        };
         Self::from_toml(&text).map_err(|source| ConfigError::Parse {
             path: path.display().to_string(),
             source,
@@ -379,6 +410,11 @@ impl Config {
 
     /// Reject values that would misbehave at runtime.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.dump.keep_last == Some(0) {
+            return Err(ConfigError::Invalid(
+                "dump.keep_last must be at least 1 or omitted for unlimited retention".into(),
+            ));
+        }
         if self.history.max_events == 0 {
             return Err(ConfigError::Invalid(
                 "history.max_events must be at least 1".into(),
@@ -404,6 +440,12 @@ impl Config {
             ));
         }
         for t in self.pressure.triggers.expand() {
+            if t.consecutive == 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "pressure.{}.consecutive must be at least 1",
+                    t.resource.as_str()
+                )));
+            }
             if !(0.0..=100.0).contains(&t.threshold_pct) {
                 return Err(ConfigError::Invalid(format!(
                     "trigger for {} has threshold_pct {} outside 0..=100",
@@ -557,6 +599,26 @@ mod tests {
         assert_eq!(mem.threshold_pct, 5.0);
         assert_eq!(mem.window, AvgWindow::Avg10, "default kept");
         assert_eq!(mem.consecutive, 4, "default kept");
+    }
+
+    #[test]
+    fn partial_cpu_tuning_keeps_its_own_threshold() {
+        let c = Config::from_toml("[pressure]\ncpu = { consecutive = 2 }").unwrap();
+        assert_eq!(c.pressure.triggers.cpu.threshold_pct, 80.0);
+        assert_eq!(c.pressure.triggers.cpu.consecutive, 2);
+        let c = Config::from_toml("[pressure]\ncpu = { threshold_pct = 20.0 }").unwrap();
+        assert_eq!(c.pressure.triggers.cpu.threshold_pct, 20.0);
+        assert!(Config::from_toml("[pressure]\ncpu = { threshhold_pct = 10 }").is_err());
+    }
+
+    #[test]
+    fn reject_settings_that_silently_discard_incidents() {
+        for text in [
+            "[dump]\nkeep_last = 0",
+            "[pressure]\ncpu = { consecutive = 0 }",
+        ] {
+            assert!(Config::from_toml(text).unwrap().validate().is_err());
+        }
     }
 
     #[test]

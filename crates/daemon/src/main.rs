@@ -4,7 +4,7 @@
 //! Three threads share one `Runtime` behind a std mutex: the IPC loop (this
 //! thread), the BPF collector, and the PSI poller. Locks are held only for
 //! short, self-contained critical sections — a batch push, a status copy, a
-//! dump write — so serving status never waits on a ring buffer drain.
+//! window copy — so serving status never waits on a ring buffer drain.
 //!
 //! The IPC half is a line-delimited JSON protocol over a Unix socket: one
 //! request per connection, one response, then close. Requests are rare (a human
@@ -51,6 +51,10 @@ struct Cli {
     /// defaults; a malformed one is a startup failure.
     #[arg(long, default_value = "/etc/blackbox/config.toml")]
     config: PathBuf,
+
+    /// Bind a private control socket in an existing directory. Skip the system PID file.
+    #[arg(long)]
+    socket: Option<String>,
 
     /// Skip BPF collection entirely (IPC and PSI only).
     ///
@@ -188,12 +192,18 @@ fn handle_client(
         Request::Status => {
             // Lock only long enough to copy the readout out; the socket write
             // below can block on a slow client and must not hold the runtime.
-            let rt = lock_runtime(runtime);
+            let mut rt = lock_runtime(runtime);
+            rt.expire_history();
             Response::Status(StatusInfo {
                 running: true,
                 pid: Some(std::process::id()),
                 uptime_secs: rt.uptime_secs(),
                 events_recorded: rt.history().len() as u64,
+                switch_span_ns: rt
+                    .history()
+                    .start_ns()
+                    .zip(rt.history().end_ns())
+                    .map(|(start, end)| end.saturating_sub(start)),
                 events_evicted: rt.history().evicted(),
                 // Counted by the BPF program itself (the DROPS map), since
                 // aya's ring buffer API does not expose overflows. Reads 0
@@ -457,11 +467,7 @@ fn main() -> anyhow::Result<()> {
     // A missing config at the default path is normal (usable with no config);
     // a config that exists but cannot be read or parsed is a real failure and
     // must not be silently replaced by defaults.
-    let config = if cli.config.exists() {
-        Config::load(&cli.config)?
-    } else {
-        Config::default()
-    };
+    let config = Config::load(&cli.config)?;
     config.validate()?;
 
     install_signal_handlers()?;
@@ -470,7 +476,14 @@ fn main() -> anyhow::Result<()> {
     let monitor = PressureMonitor::new(config.pressure.triggers.expand());
     let runtime: SharedRuntime = Arc::new(Mutex::new(Runtime::new(history, monitor, config)));
 
-    let (listener, socket_path) = bind_socket()?;
+    let (listener, socket_path) = if let Some(path) = &cli.socket {
+        // Never unlink an existing file or probe the system sockets here.
+        let listener = UnixListener::bind(path).with_context(|| format!("binding {path}"))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        (listener, path.clone())
+    } else {
+        bind_socket()?
+    };
 
     // Workers start before the PID file: if a spawn fails, what remains is at
     // most a stale socket (the next start removes it before binding) and no
@@ -505,10 +518,12 @@ fn main() -> anyhow::Result<()> {
     // PID file, best-effort: writing it needs a writable /run, which a
     // non-root run does not have. Ignoring the failure keeps the daemon
     // usable in both cases.
-    if let Some(parent) = Path::new(PID_PATH).parent() {
-        let _ = fs::create_dir_all(parent);
+    if cli.socket.is_none() {
+        if let Some(parent) = Path::new(PID_PATH).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(PID_PATH, format!("{}", std::process::id()));
     }
-    let _ = fs::write(PID_PATH, format!("{}", std::process::id()));
 
     eprintln!("blackboxd listening on {socket_path}");
 
@@ -528,8 +543,10 @@ fn main() -> anyhow::Result<()> {
         let _ = worker.join();
     }
     let _ = fs::remove_file(&socket_path);
-    let _ = fs::remove_file(PID_PATH);
-    eprintln!("blackboxd: stopped (control socket and PID file removed)");
+    if cli.socket.is_none() {
+        let _ = fs::remove_file(PID_PATH);
+    }
+    eprintln!("blackboxd: stopped");
     Ok(())
 }
 

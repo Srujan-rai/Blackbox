@@ -9,7 +9,7 @@ use blackbox_core::psi::{PressureMonitor, PsiSnapshot, TriggerFired};
 use blackbox_core::{collect as collect_host, uptime_ns};
 use nix::time::{clock_gettime, ClockId};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,6 +56,8 @@ pub struct Runtime {
 #[derive(Debug, Clone)]
 pub struct Capture {
     trigger: TriggerInfo,
+    filter_pids: Vec<u32>,
+    max_duration_ns: u64,
     events: Vec<SchedSwitch>,
     lifecycle: Vec<LifecycleEvent>,
     events_evicted: u64,
@@ -77,32 +79,35 @@ impl Capture {
         let mut lifecycle = self.lifecycle;
         lifecycle.sort_by_key(|e| e.ts_ns);
 
-        // The window spans both streams: a fork/exec/exit is part of the story
-        // even when the sched window is empty.
-        let earliest = events
-            .first()
-            .map(|e| e.ts_ns)
-            .into_iter()
-            .chain(lifecycle.first().map(|e| e.ts_ns))
-            .min();
-        let latest = events
+        // Both streams share one horizon. A quiet stream can still have old
+        // records, including late arrivals hidden behind newer timestamps.
+        let end_mono = events
             .last()
             .map(|e| e.ts_ns)
             .into_iter()
             .chain(lifecycle.last().map(|e| e.ts_ns))
-            .max();
-        let (start_mono, end_mono) = match (earliest, latest) {
-            (Some(f), Some(l)) => (f, l),
-            _ => (0, 0),
-        };
+            .max()
+            .unwrap_or(0);
+        let cutoff = end_mono.saturating_sub(self.max_duration_ns);
+        let skipped = events.partition_point(|e| e.ts_ns < cutoff);
+        let events = &events[skipped..];
+        let skipped_life = lifecycle.partition_point(|e| e.ts_ns < cutoff);
+        lifecycle.drain(..skipped_life);
+        let start_mono = events
+            .first()
+            .map(|e| e.ts_ns)
+            .into_iter()
+            .chain(lifecycle.first().map(|e| e.ts_ns))
+            .min()
+            .unwrap_or(0);
 
         let dump_events: Vec<DumpEvent> = events.iter().map(|e| e.into()).collect();
         let overhead = OverheadInfo {
             events_recorded: dump_events.len() as u64,
-            events_evicted: self.events_evicted,
+            events_evicted: self.events_evicted + skipped as u64,
             events_dropped_kernel: self.kernel_drops,
             lifecycle_recorded: lifecycle.len() as u64,
-            lifecycle_evicted: self.lifecycle_evicted,
+            lifecycle_evicted: self.lifecycle_evicted + skipped_life as u64,
             lifecycle_dropped_kernel: self.lifecycle_kernel_drops,
         };
 
@@ -118,9 +123,10 @@ impl Capture {
             self.clock_offset_ns,
             // Eviction means a configured cap let events fall out of the
             // window, which is exactly what `truncated` promises to report.
-            self.events_evicted > 0,
+            overhead.events_evicted > 0 || overhead.lifecycle_evicted > 0,
         );
         dump.runq_measured = self.runq_measured;
+        dump.filter_pids = self.filter_pids;
         dump
     }
 }
@@ -188,6 +194,15 @@ impl Runtime {
     pub fn record_switch(&mut self, event: SchedSwitch) {
         self.latency.record(&event);
         self.history.push(event);
+    }
+
+    /// Keep status and captures current even if a filtered task stops running.
+    pub fn expire_history(&mut self) {
+        if let Some(now) = monotonic_ns() {
+            let cutoff = now.saturating_sub(self.history.max_duration_ns());
+            self.history.evict_before(cutoff);
+            self.lifecycle.evict_before(cutoff);
+        }
     }
 
     /// Close the current latency sample; `Some` means the trigger fired.
@@ -301,6 +316,8 @@ impl Runtime {
         }
 
         Capture {
+            filter_pids: self.config.bpf.filter_pids.clone(),
+            max_duration_ns: self.history.max_duration_ns(),
             trigger: TriggerInfo {
                 reason: trigger_reason.to_string(),
                 detail: trigger_detail.unwrap_or("").to_string(),
@@ -363,6 +380,14 @@ impl Runtime {
 
     /// Record that a dump was just written, for the status readout.
     pub fn note_trigger(&mut self, dump: &Dump) {
+        // Manual and automatic writes run concurrently and can finish in
+        // reverse order. Status should describe the latest capture.
+        if self
+            .last_trigger_time
+            .is_some_and(|ts| ts > dump.generated_unix_ns)
+        {
+            return;
+        }
         self.last_trigger_reason = Some(dump.trigger.reason.clone());
         self.last_trigger_time = Some(dump.generated_unix_ns);
     }
@@ -386,13 +411,12 @@ impl Runtime {
 /// and the temporary file is created with `O_EXCL`, so a symlink planted in
 /// a shared directory such as `/tmp` is never followed by a root daemon.
 pub fn persist(cfg: &DumpConfig, dump: &Dump, requested: Option<&Path>) -> anyhow::Result<PathBuf> {
-    let json = serde_json::to_vec_pretty(dump)?;
     let path = match requested {
         Some(target) => {
             if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            write_atomic(target, &json, EXPLICIT_DUMP_MODE, true)?
+            write_atomic(target, dump, EXPLICIT_DUMP_MODE, true)?
         }
         None => {
             let dir = if fs::create_dir_all(&cfg.dir).is_ok() {
@@ -410,19 +434,19 @@ pub fn persist(cfg: &DumpConfig, dump: &Dump, requested: Option<&Path>) -> anyho
             };
             // Untimestamped mode is one rolling file by definition.
             let replace = !cfg.timestamped_names;
-            write_atomic(&dir.join(name), &json, DUMP_DIR_MODE, replace)?
+            write_atomic(&dir.join(name), dump, DUMP_DIR_MODE, replace)?
         }
     };
     enforce_retention(cfg)?;
     Ok(path)
 }
 
-/// Write `bytes` to `target` atomically and return where it landed.
+/// Stream a dump to `target` atomically and return where it landed.
 ///
 /// `replace` renames over an existing target (a symlink there is replaced,
 /// not followed). Otherwise the file is hard-linked into place, which fails
 /// rather than clobbers, and a taken name gets a `-1`, `-2`, ... suffix.
-fn write_atomic(target: &Path, bytes: &[u8], mode: u32, replace: bool) -> anyhow::Result<PathBuf> {
+fn write_atomic(target: &Path, dump: &Dump, mode: u32, replace: bool) -> anyhow::Result<PathBuf> {
     let dir = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -433,9 +457,14 @@ fn write_atomic(target: &Path, bytes: &[u8], mode: u32, replace: bool) -> anyhow
         .to_string_lossy()
         .into_owned();
 
-    let (tmp, mut file) = create_temp(dir, &name, mode)?;
+    let (tmp, file) = create_temp(dir, &name, mode)?;
     let result = (|| -> anyhow::Result<PathBuf> {
-        file.write_all(bytes)?;
+        // Avoid allocating another full copy of the trace during a stall.
+        {
+            let mut writer = BufWriter::with_capacity(64 * 1024, &file);
+            serde_json::to_writer_pretty(&mut writer, dump)?;
+            writer.flush()?;
+        }
         file.sync_all()?;
         drop(file);
         if replace {
@@ -504,7 +533,22 @@ fn create_temp(dir: &Path, name: &str, mode: u32) -> anyhow::Result<(PathBuf, fs
 /// Retention must only ever delete its own dumps: a dump dir pointed at a
 /// shared location (`/tmp`, a home directory) holds other `.json` files.
 fn is_blackbox_dump(name: &str) -> bool {
-    name == "blackbox.json" || (name.starts_with("blackbox-") && name.ends_with(".json"))
+    if name == "blackbox.json" {
+        return true;
+    }
+    let Some(stem) = name
+        .strip_prefix("blackbox-")
+        .and_then(|s| s.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    // Timestamp with an optional numeric collision suffix. A shared
+    // directory may also contain blackbox-settings.json or a named export.
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match stem.split_once('-') {
+        Some((timestamp, suffix)) => numeric(timestamp) && numeric(suffix),
+        None => numeric(stem),
+    }
 }
 
 /// Keep the newest `keep_last` blackbox dumps in the configured directory.
@@ -644,7 +688,50 @@ mod tests {
         }
         assert!(rt.lifecycle().len() <= 100);
         assert!(rt.lifecycle().evicted() >= 100);
+        assert!(rt.build_dump("manual", None).window.truncated);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn both_streams_share_the_newest_records_time_limit() {
+        let mut rt = runtime_in(Path::new("."), None);
+        rt.config.bpf.filter_pids = vec![42];
+        let switch = |ts| SchedSwitch::new(ts, 0, 0, 42, 1, b"idle", b"worker");
+        let life = |ts| LifecycleEvent {
+            ts_ns: ts,
+            kind: blackbox_core::LifecycleKind::Exec,
+            pid: 42,
+            peer_pid: 42,
+            value: 0,
+            comm: "worker".into(),
+            name: String::new(),
+        };
+        let second = 1_000_000_000;
+        rt.lifecycle_mut().push(life(second));
+        rt.record_switch(switch(100 * second));
+        let dump = rt.build_dump("manual", None);
+        assert!(dump.lifecycle.is_empty());
+        assert_eq!(dump.filter_pids, [42]);
+        assert_eq!(dump.overhead.lifecycle_evicted, 1);
+        assert!(dump.window.truncated);
+        rt.lifecycle_mut().push(life(130 * second));
+        assert_eq!(rt.build_dump("manual", None).window.span_ns, 30 * second);
+        rt.lifecycle_mut().push(life(131 * second));
+        let dump = rt.build_dump("manual", None);
+        assert!(dump.events.is_empty());
+        assert_eq!(dump.overhead.events_evicted, 1);
+        assert_eq!(dump.window.span_ns, second);
+    }
+
+    #[test]
+    fn a_late_write_does_not_roll_back_last_trigger() {
+        let mut rt = runtime_in(Path::new("."), None);
+        let older = rt.build_dump("manual", None);
+        let mut newer = rt.build_dump("oom", None);
+        newer.generated_unix_ns = older.generated_unix_ns + 1;
+        rt.note_trigger(&newer);
+        rt.note_trigger(&older);
+        assert_eq!(rt.last_trigger_reason().as_deref(), Some("oom"));
     }
 
     #[test]
@@ -732,6 +819,7 @@ mod tests {
         let blocker = dir.join("blocked");
         fs::write(&blocker, "not a directory").unwrap();
         let mut rt = runtime_in(&blocker, None);
+        rt.config.dump.timestamped_names = true;
         let dump = rt.build_dump("manual", None);
         let path = rt.write_dump(&dump).unwrap();
         assert!(path.starts_with("/tmp"), "fell back to {path:?}");
@@ -912,6 +1000,9 @@ mod tests {
         let dir = scratch("retention-foreign");
         fs::write(dir.join("package.json"), "{}").unwrap();
         fs::write(dir.join("notes.json"), "{}").unwrap();
+        fs::write(dir.join("blackbox-notes.json"), "{}").unwrap();
+        assert!(is_blackbox_dump("blackbox-1670000000000-1.json"));
+        assert!(!is_blackbox_dump("blackbox-123-backup.json"));
         let mut rt = runtime_in(&dir, Some(1));
         for _ in 0..3 {
             let dump = rt.build_dump("manual", None);
@@ -919,6 +1010,7 @@ mod tests {
         }
         assert!(dir.join("package.json").exists());
         assert!(dir.join("notes.json").exists());
+        assert!(dir.join("blackbox-notes.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -25,7 +25,7 @@ use crate::runtime::{persist, Runtime};
 /// What the IPC thread and both workers share.
 ///
 /// A plain std mutex: every critical section here is short (a batch push, a
-/// status read, a dump write) and std's is dependency-free, which matters
+/// status read, a window copy) and std's is dependency-free, which matters
 /// more than fairness for three threads.
 pub type SharedRuntime = Arc<Mutex<Runtime>>;
 
@@ -70,7 +70,8 @@ pub fn dump_now(
     requested: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
     let (capture, dump_cfg) = {
-        let rt = lock_runtime(runtime);
+        let mut rt = lock_runtime(runtime);
+        rt.expire_history();
         (rt.capture(reason, detail), rt.config().dump.clone())
     };
     let dump = capture.into_dump();
@@ -181,6 +182,8 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
 
     // Set when a drain stopped at its batch cap with records possibly left.
     let mut backlog = false;
+    let mut batch = Vec::with_capacity(MAX_BATCH);
+    let mut lifecycle_batch: Vec<LifecycleEvent> = Vec::with_capacity(64);
 
     while !stop_requested() {
         // At the top of the loop, so no `continue` below can skip it. Skipped
@@ -199,13 +202,24 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
                 PollFd::new(ringbuf.as_fd(), PollFlags::POLLIN),
                 PollFd::new(lifecycle.as_fd(), PollFlags::POLLIN),
             ];
-            poll(&mut fds, IDLE_POLL_MS)
+            poll(&mut fds, IDLE_POLL_MS).and_then(|n| {
+                let failed = PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL;
+                if fds
+                    .iter()
+                    .any(|fd| fd.revents().is_some_and(|flags| flags.intersects(failed)))
+                {
+                    return Err(Errno::EIO);
+                }
+                Ok(n)
+            })
         };
         match ready {
             // A signal interrupted poll; the loop head re-checks the flag.
             Err(Errno::EINTR) => continue,
             Err(err) => {
-                eprintln!("blackboxd: ring buffer poll failed: {err}; stopping collection");
+                let reason = format!("ring buffer poll failed: {err}");
+                eprintln!("blackboxd: {reason}; stopping collection");
+                lock_runtime(&runtime).set_bpf_status(false, Some(reason));
                 break;
             }
             // Ready or timed out — try draining either way; an empty ring
@@ -216,9 +230,12 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         // Decode into a local batch first, then lock once to push it. The
         // lock is never held while reading a ring buffer, and never once
         // per event.
-        let mut batch = Vec::with_capacity(1024);
-        while batch.len() < MAX_BATCH {
+        // Count discarded records toward the cap too. A stale object must
+        // never keep us inside a drain indefinitely.
+        let mut switches_read = 0;
+        for _ in 0..MAX_BATCH {
             let Some(item) = ringbuf.next() else { break };
+            switches_read += 1;
             match SchedSwitch::from_bytes(&item) {
                 // Without run-queue tracking those 4 bytes are undefined
                 // padding from an older object, not a measurement.
@@ -240,10 +257,11 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             }
         }
 
-        // Lifecycle events are much rarer, so a smaller batch cap is plenty.
-        let mut lifecycle_batch: Vec<LifecycleEvent> = Vec::with_capacity(64);
-        while lifecycle_batch.len() < MAX_BATCH {
+        // Drain lifecycle events independently with the same work limit.
+        let mut lifecycle_read = 0;
+        for _ in 0..MAX_BATCH {
             let Some(item) = lifecycle.next() else { break };
+            lifecycle_read += 1;
             match LifecycleRecord::from_bytes(&item).and_then(|r| LifecycleEvent::from_record(&r)) {
                 Some(event) => lifecycle_batch.push(event),
                 None => {
@@ -259,7 +277,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             }
         }
 
-        backlog = batch.len() >= MAX_BATCH || lifecycle_batch.len() >= MAX_BATCH;
+        backlog = switches_read == MAX_BATCH || lifecycle_read == MAX_BATCH;
 
         if let Some(drops) = drops.as_ref() {
             if last_drop_read.elapsed() >= DROP_REFRESH {
@@ -275,10 +293,10 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         collected += batch.len() as u64;
         lifecycle_collected += lifecycle_batch.len() as u64;
         let mut rt = lock_runtime(&runtime);
-        for event in batch {
+        for event in batch.drain(..) {
             rt.record_switch(event);
         }
-        for event in lifecycle_batch {
+        for event in lifecycle_batch.drain(..) {
             rt.lifecycle_mut().push(event);
         }
     }

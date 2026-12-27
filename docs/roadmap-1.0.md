@@ -25,6 +25,11 @@ Open:
 
 ## 0.4: trust the numbers
 
+The [validation guide](validation.md) covers the kernel tests, historical
+captures and local comparisons with `runqlat` and `perf sched`. The
+[PID filter results](overhead.md#pid-filter-in-a-vm) include the workload
+and reproduction steps. The release gate still requires a passing CI matrix.
+
 | Item | Effort |
 |---|---|
 | CI job that boots kernels 5.15, 6.1, 6.8 and 7.0 in a VM, loads the object, attaches every program and checks a short dump | M |

@@ -25,6 +25,9 @@ pub struct StatusInfo {
     pub pid: Option<u32>,
     pub uptime_secs: Option<u64>,
     pub events_recorded: u64,
+    /// Approximate time covered by the retained scheduler switches.
+    #[serde(default)]
+    pub switch_span_ns: Option<u64>,
     pub events_evicted: u64,
     pub events_dropped_kernel: u64,
     /// Lifecycle records the kernel ring buffer could not queue.
@@ -99,6 +102,7 @@ mod tests {
             pid: Some(42),
             uptime_secs: Some(7),
             events_recorded: 10,
+            switch_span_ns: Some(250_000_000),
             events_evicted: 3,
             events_dropped_kernel: 1,
             lifecycle_dropped_kernel: 2,
@@ -116,6 +120,7 @@ mod tests {
         match serde_json::from_str::<Response>(&text).unwrap() {
             Response::Status(s) => {
                 assert_eq!(s.pid, Some(42));
+                assert_eq!(s.switch_span_ns, Some(250_000_000));
                 assert_eq!(s.events_dropped_kernel, 1);
                 assert_eq!(s.last_trigger_reason.as_deref(), Some("manual"));
                 assert!(s.bpf_attached);
@@ -159,9 +164,11 @@ mod tests {
             .expect("object");
         obj.remove("bpf_attached");
         obj.remove("bpf_error");
+        obj.remove("switch_span_ns");
         match serde_json::from_value::<Response>(value).unwrap() {
             Response::Status(s) => {
                 assert!(s.running);
+                assert_eq!(s.switch_span_ns, None);
                 assert!(!s.bpf_attached);
                 assert_eq!(s.bpf_error, None);
             }

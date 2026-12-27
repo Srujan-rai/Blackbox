@@ -1,7 +1,7 @@
 use anyhow::Result;
 use blackbox_core::dump::Dump;
 use blackbox_core::ipc::{Request, Response, StatusInfo, DEFAULT_SOCKET_PATHS};
-use blackbox_core::perfetto::to_chrome_json;
+use blackbox_core::perfetto::{write_chrome_json, ExportOptions};
 use blackbox_core::report::{render_report_with, ReportOptions};
 use clap::{Parser, Subcommand};
 use std::fs;
@@ -15,6 +15,10 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(name = "blackbox", version, about = "Manage blackbox trace collection")]
 struct Cli {
+    /// Use only this control socket, including when starting a daemon.
+    #[arg(long, global = true)]
+    socket: Option<String>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -56,10 +60,17 @@ enum Cmd {
     },
 }
 
-/// Send one request to a running daemon, trying each known socket in turn.
-fn send_request(req: &Request) -> Result<Response> {
+// Explicit sockets must never fall back to a system daemon, even during stop.
+fn socket_paths<'a>(socket: &'a Option<&'a str>) -> &'a [&'a str] {
+    match socket {
+        Some(path) => std::slice::from_ref(path),
+        None => DEFAULT_SOCKET_PATHS,
+    }
+}
+
+fn send_request(socket: Option<&str>, req: &Request) -> Result<Response> {
     let mut errors = Vec::new();
-    for path in DEFAULT_SOCKET_PATHS.iter() {
+    for path in socket_paths(&socket) {
         match UnixStream::connect(path) {
             Ok(mut stream) => {
                 let data = serde_json::to_string(req)?;
@@ -92,10 +103,10 @@ fn daemon_command() -> Command {
 }
 
 /// Start the daemon and confirm it is accepting requests.
-fn start(config: &Path, foreground: bool) -> Result<()> {
+fn start(config: &Path, foreground: bool, socket: Option<&str>) -> Result<()> {
     // A daemon that already answers would otherwise make the readiness probe
     // below report the *old* daemon as freshly started.
-    if let Ok(Response::Status(info)) = send_request(&Request::Status) {
+    if let Ok(Response::Status(info)) = send_request(socket, &Request::Status) {
         anyhow::bail!(
             "blackboxd is already running (pid {}) on {}; `blackbox stop` it first",
             info.pid
@@ -106,6 +117,9 @@ fn start(config: &Path, foreground: bool) -> Result<()> {
     }
     let mut cmd = daemon_command();
     cmd.arg("--config").arg(config);
+    if let Some(path) = socket {
+        cmd.arg("--socket").arg(path);
+    }
 
     if foreground {
         // Foreground: hand the terminal to the daemon so its logs and Ctrl-C
@@ -140,7 +154,7 @@ fn start(config: &Path, foreground: bool) -> Result<()> {
     let mut last_err = String::from("daemon did not answer");
     for _ in 0..50 {
         thread::sleep(Duration::from_millis(100));
-        match send_request(&Request::Status) {
+        match send_request(socket, &Request::Status) {
             Ok(Response::Status(info)) => {
                 println!(
                     "blackboxd started (pid {}), listening on {}",
@@ -241,10 +255,13 @@ fn print_status(info: StatusInfo) {
     println!();
     println!("ring buffer");
     println!("  events retained {}", info.events_recorded);
+    if let Some(span) = info.switch_span_ns {
+        println!("  switch history  {:.3}s", span as f64 / 1e9);
+    }
     println!("  history evicted {}", info.events_evicted);
     if info.events_dropped_kernel > 0 {
         println!(
-            "  kernel drops    {} (trace has holes; totals are lower bounds)",
+            "  kernel drops    {} since attachment (totals may be incomplete)",
             info.events_dropped_kernel
         );
     } else {
@@ -266,14 +283,15 @@ fn print_status(info: StatusInfo) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let socket = cli.socket.as_deref();
     match cli.cmd {
-        Cmd::Start { config, foreground } => start(&config, foreground)?,
-        Cmd::Status => match send_request(&Request::Status)? {
+        Cmd::Start { config, foreground } => start(&config, foreground, socket)?,
+        Cmd::Status => match send_request(socket, &Request::Status)? {
             Response::Status(info) => print_status(info),
             Response::Error(e) => anyhow::bail!(e),
             _ => anyhow::bail!("unexpected response from daemon"),
         },
-        Cmd::Stop => match send_request(&Request::Stop)? {
+        Cmd::Stop => match send_request(socket, &Request::Stop)? {
             Response::Stop(result) => {
                 if !result.success {
                     anyhow::bail!(result.message);
@@ -285,7 +303,7 @@ fn main() -> Result<()> {
                 // deadline means a worker is stuck.
                 let mut gone = false;
                 for _ in 0..50 {
-                    let any = DEFAULT_SOCKET_PATHS
+                    let any = socket_paths(&socket)
                         .iter()
                         .any(|p| UnixStream::connect(p).is_ok());
                     if !any {
@@ -315,7 +333,7 @@ fn main() -> Result<()> {
                 .map(std::path::absolute)
                 .transpose()?
                 .map(|p| p.to_string_lossy().to_string());
-            match send_request(&Request::Dump { output: output_str })? {
+            match send_request(socket, &Request::Dump { output: output_str })? {
                 Response::Dump(result) => {
                     if !result.success {
                         anyhow::bail!(result.message);
@@ -335,11 +353,15 @@ fn main() -> Result<()> {
             top,
             per_cpu,
         } => {
-            let text = fs::read_to_string(&file)?;
-            let dump: Dump = serde_json::from_str(&text)?;
+            // Release the input buffer before reconstructing the trace.
+            let dump: Dump = serde_json::from_slice(&fs::read(&file)?)?;
             dump.validate().map_err(|e| anyhow::anyhow!(e))?;
             if perfetto {
-                println!("{}", to_chrome_json(&dump)?);
+                let mut out =
+                    std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+                write_chrome_json(&mut out, &dump, ExportOptions::default())?;
+                writeln!(out)?;
+                out.flush()?;
             } else {
                 println!(
                     "{}",

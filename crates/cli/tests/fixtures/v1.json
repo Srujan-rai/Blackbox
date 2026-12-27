@@ -1,0 +1,462 @@
+{
+  "schema_version": 1,
+  "generated_unix_ns": 1797859013466188757,
+  "clock_offset_ns": 1797859011996188757,
+  "trigger": {
+    "reason": "manual",
+    "detail": "requested via CLI"
+  },
+  "window": {
+    "start_monotonic_ns": 1478711722,
+    "end_monotonic_ns": 1478775118,
+    "start_unix_ns": 1797859013474900479,
+    "end_unix_ns": 1797859013474963875,
+    "span_ns": 63396,
+    "truncated": true
+  },
+  "host": {
+    "hostname": "blackbox-test",
+    "kernel": "6.1.0-47-cloud-amd64",
+    "boot_id": "580700e1-18d6-4cdf-839b-ee072b8cb8db",
+    "uptime_ns": 790000000
+  },
+  "overhead": {
+    "events_recorded": 48,
+    "events_evicted": 462638,
+    "events_dropped_kernel": 0
+  },
+  "events": [
+    {
+      "ts_ns": 1478711722,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478712967,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478714190,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478715431,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478716652,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478717896,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478719117,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478720419,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478721658,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478722986,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478724231,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478725716,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478726944,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478728339,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478729563,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478730870,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478732165,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478733457,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478734679,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478735915,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478737163,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478738474,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478739788,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478741133,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478742115,
+      "cpu": 2,
+      "prev_pid": 112,
+      "prev_comm": "blackbox",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/2"
+    },
+    {
+      "ts_ns": 1478742480,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478748870,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478749180,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 106,
+      "next_comm": "blackboxd"
+    },
+    {
+      "ts_ns": 1478750961,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478752454,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478753684,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478754936,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478756227,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478757474,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478758731,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478759984,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478761213,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478762470,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478763734,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478764993,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478766227,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478767477,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478768718,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478769985,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478771213,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478772522,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    },
+    {
+      "ts_ns": 1478773871,
+      "cpu": 0,
+      "prev_pid": 107,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 1478775118,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 107,
+      "next_comm": "bpf-collector"
+    }
+  ]
+}

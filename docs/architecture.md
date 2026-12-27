@@ -26,9 +26,9 @@ ways:
 - `history.max_events` — a hard memory cap, and
 - `history.max_seconds` — a width cap.
 
-The retained window is the **smaller** of the two. On a quiet machine the time
-cap wins; on a busy one the event cap does. A dump records which cap was hit
-(`window.truncated`) and how many events were evicted (`overhead.events_evicted`).
+The first cap reached limits the window. A dump records whether either stream
+has evicted any events (`window.truncated`) and the cumulative eviction count
+for each stream.
 
 Lifecycle events get their own bounded window (`LifecycleRing`) with the same
 two caps. They are orders of magnitude rarer than context switches, so in
@@ -69,10 +69,12 @@ There is no on-disk history, and a crash loses the window.
    `LatencyMonitor` sample each poll; the collector fills that sample as it
    pushes events, so the history is never rescanned.
 
-Every critical section is short (a batch push, a status copy, a dump write), so
-`status` never waits behind a ring-buffer drain. Both workers re-check a
-process-wide stop flag each iteration, so `SIGINT`/`SIGTERM` shutdown is bounded
-to a few hundred milliseconds without interrupting a syscall mid-work.
+The collector reuses its batch buffers. Status and capture expire both
+streams against the monotonic clock, including during quiet periods. A dump
+copies the retained data under the runtime lock, then sorts it and streams
+JSON into a temporary file after releasing the lock. The CLI also streams
+Perfetto output so it can export a large trace without building a JSON tree
+for all its slices.
 
 ## Failure posture
 
@@ -111,6 +113,13 @@ pid 0 is the per-CPU idle task: every CPU has one, so it is "on CPU" in
 parallel and is excluded from rankings, latency and the Perfetto tracks, and
 reported as idle time instead.
 
+When the two PIDs disagree, an intervening switch is missing and the CPU
+interval is discarded. For a PID-filtered capture only listed threads have
+complete switch histories. Their neighbours stay in the raw records for
+context. Waits are paired independently by thread ID, so a switch-in at
+the very end of the trace can close a wait even if it has no CPU slice.
+A recorded fork clears any pending wait for the new child's PID.
+
 ### Run-queue latency
 
 `prev_state` only sees waits that *start* with a preemption. A task that
@@ -138,6 +147,15 @@ attached; otherwise it zeroes it and the dump says `runq_measured: false`.
 
 This is why the CPU id is stamped in BPF: it is not in the tracepoint payload,
 and intervals cannot be rebuilt per CPU without it.
+
+## Sharing tracepoints with perf
+
+Each BPF entry point returns 1 after its handler finishes, including when
+a PID filter skips the event or a ring buffer fills. Returning zero in
+these programs also suppresses events for other perf listeners attached
+to that tracepoint. The default Aya tracepoint wrapper used by earlier
+builds always returned zero. The kernel tests open independent perf
+counters for all six hooks to catch a regression.
 
 ## Wire format
 
@@ -177,9 +195,8 @@ The same discipline applies to the second record, `Lifecycle`
   `sched_wakeup`'s `format` into `WAKEUP_LAYOUT` (default 24, after an inline
   `comm[16]`), for the same reason as fork.
 
-These come from the same `…/events/sched/*/format` files and were verified
-against a real kernel; they have been stable kernel ABI for the lifetime of the
-tracepoints. A lifecycle record whose `kind` is unknown is dropped in userspace,
+The [kernel matrix](validation.md#live-kernel-matrix) exercises these
+layouts with a known child process. A lifecycle record whose `kind` is unknown is dropped in userspace,
 and counted as malformed. Attaching the lifecycle tracepoints is best-effort:
 if a kernel lacks one, the daemon logs it and keeps collecting `sched_switch`.
 
@@ -188,13 +205,15 @@ if a kernel lacks one, the daemon logs it and keeps collecting `sched_switch`.
 Alongside `EVENTS` and `LIFECYCLE` the object defines `FILTER`, a plain 33-entry
 `BPF_MAP_TYPE_ARRAY` of `u32`. Slot 0 is the pid count (0 = trace everything,
 the default); slots 1–32 hold the configured pids (`[bpf].filter_pids`, capped
-at 32 by `MAX_FILTER_PIDS` in `blackbox-core`). Every program calls
-`passes_filter(pid, peer)`:
+at 32 by `MAX_FILTER_PIDS` in `blackbox-core`). The filter checks the
+PIDs carried by each event.
 
-- `sched_switch` passes `(prev_pid, next_pid)` — the event is kept when either
-  side of the switch is in the list;
-- fork passes `(parent_pid, child_pid)`; exec and exit pass `(pid, old_pid)` /
-  `(pid, 0)`.
+- `sched_switch` checks `(prev_pid, next_pid)`. A match on either side
+  keeps the event. A miss skips reading both task names and `prev_state`.
+- Fork checks `(parent_pid, child_pid)`, exec checks `(pid, old_pid)` and
+  exit checks the exiting PID.
+- Both wakeup hooks check the woken PID. Only selected tasks accumulate
+  run-queue waits.
 
 With an empty filter the lookup is one map read (slot 0 reads 0) and always
 passes. The daemon fills the map **before attaching any program** (via aya's

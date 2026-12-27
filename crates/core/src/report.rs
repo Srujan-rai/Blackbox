@@ -38,17 +38,16 @@ pub fn render_report(dump: &Dump) -> String {
 pub fn render_report_with(dump: &Dump, opts: ReportOptions) -> String {
     let mut out = String::new();
     let slices = dump.slices();
-    let gaps = crate::oncpu::gaps(&slices);
+    let filtered = !dump.filter_pids.is_empty();
 
     header(&mut out, dump);
     integrity(&mut out, dump, &slices);
-    top_consumers(&mut out, &slices, opts);
+    top_consumers(&mut out, &slices, opts, filtered);
     runq_latency(&mut out, dump, opts);
-    longest_delays(&mut out, dump, &gaps, opts);
-    busiest_blocked(&mut out, &gaps, opts);
+    gap_tables(&mut out, dump, opts);
     lifecycle_section(&mut out, dump, opts);
     if opts.per_cpu {
-        per_cpu_table(&mut out, &slices);
+        per_cpu_table(&mut out, &slices, filtered);
     }
 
     out
@@ -59,6 +58,13 @@ fn header(out: &mut String, dump: &Dump) {
     kv(out, "generated", &format_wall(dump.generated_unix_ns));
     kv(out, "trigger", &dump.trigger.reason);
     kv(out, "detail", &dump.trigger.detail);
+    if !dump.filter_pids.is_empty() {
+        kv(
+            out,
+            "scope",
+            &format!("filtered to pids {:?}", dump.filter_pids),
+        );
+    }
     kv(
         out,
         "window",
@@ -95,19 +101,16 @@ fn integrity(out: &mut String, dump: &Dump, slices: &[OnCpuSlice]) {
     // reader can see the line was considered and came back clean.
     if dump.overhead.events_dropped_kernel > 0 {
         let dropped = dump.overhead.events_dropped_kernel;
-        // What the kernel could not queue is only knowable against what it
-        // could: kept + dropped is every event that reached the tracepoint.
-        let seen = dropped.saturating_add(dump.overhead.events_recorded);
-        let pct = if seen == 0 {
-            0.0
-        } else {
-            (dropped as f64 / seen as f64) * 100.0
-        };
+        // Both drops and evictions are cumulative since attachment.
+        let seen = dropped
+            .saturating_add(dump.overhead.events_recorded)
+            .saturating_add(dump.overhead.events_evicted);
+        let pct = (dropped as f64 / seen as f64) * 100.0;
         kv(
             out,
             "kernel drops",
             &format!(
-                "{dropped} ({pct:.1}% of events seen) WARNING: trace has holes, totals below are lower bounds"
+                "{dropped} ({pct:.1}% of events seen since attachment) WARNING: totals may be incomplete"
             ),
         );
     } else {
@@ -125,6 +128,23 @@ fn integrity(out: &mut String, dump: &Dump, slices: &[OnCpuSlice]) {
             out,
             "lifecycle events",
             &dump.overhead.lifecycle_recorded.to_string(),
+        );
+    }
+    if dump.overhead.lifecycle_evicted > 0 {
+        kv(
+            out,
+            "lifecycle evicted",
+            &dump.overhead.lifecycle_evicted.to_string(),
+        );
+    }
+    if dump.overhead.lifecycle_dropped_kernel > 0 {
+        kv(
+            out,
+            "lifecycle drops",
+            &format!(
+                "{} WARNING: fork, exec or exit events lost since attachment",
+                dump.overhead.lifecycle_dropped_kernel
+            ),
         );
     }
     if dump.window.truncated {
@@ -153,11 +173,10 @@ fn integrity(out: &mut String, dump: &Dump, slices: &[OnCpuSlice]) {
     out.push('\n');
 }
 
-fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions) {
+fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, filtered: bool) {
     rule(out, "top cpu consumers");
-    // Percentages are of all observed CPU time, idle included, so they read
-    // as "share of the machine". The idle task itself is not a consumer: it
-    // is reported as the idle remainder instead of topping the table.
+    // A filtered recording only observes time for the selected tasks.
+    // Otherwise include idle in the denominator and report it separately.
     let capacity_ns: u64 = slices.iter().map(OnCpuSlice::duration_ns).sum();
     let idle_ns: u64 = slices
         .iter()
@@ -184,15 +203,19 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions) {
     // pid breaks ties so the same dump always renders the same report.
     rows.sort_by_key(|r| (Reverse(r.2), r.0));
 
-    if rows.is_empty() {
+    if capacity_ns == 0 {
         out.push_str("  no on-cpu activity recorded\n\n");
         return;
     }
-    out.push_str(&format!(
-        "  cpu busy {:.1}%, idle {:.1}% of observed cpu time\n\n",
-        100.0 - pct_of(idle_ns),
-        pct_of(idle_ns)
-    ));
+    if filtered {
+        out.push_str("  share of CPU time recorded for the selected tasks\n\n");
+    } else {
+        out.push_str(&format!(
+            "  cpu busy {:.1}%, idle {:.1}% of observed cpu time\n\n",
+            100.0 - pct_of(idle_ns),
+            pct_of(idle_ns)
+        ));
+    }
     for (pid, comm, ns) in rows.iter().take(opts.top) {
         let comm = printable(comm);
         out.push_str(&format!(
@@ -227,7 +250,7 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
     // pid -> (comm, total, count, max)
     let mut per_task: HashMap<u32, (String, u64, u64, u64)> = HashMap::new();
     for e in &dump.events {
-        if e.runq_ns == crate::event::RUNQ_UNKNOWN || e.next_pid == crate::event::IDLE_PID {
+        if e.runq_ns == crate::event::RUNQ_UNKNOWN || !dump.tracks(e.next_pid) {
             continue;
         }
         let w = u64::from(e.runq_ns);
@@ -297,7 +320,7 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
         out.push_str(&format!(
             "  {:>10}  pid {pid:<8} {comm}  ({count} waits, worst {})\n",
             fmt_dur(*total),
-            fmt_dur(*worst)
+            fmt_wait(*worst)
         ));
     }
     if rows.len() > opts.top {
@@ -306,7 +329,6 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
     out.push('\n');
 }
 
-/// Nearest-rank percentile of an ascending, non-empty slice.
 /// A run-queue wait for display. The BPF side saturates waits at `u32::MAX`
 /// ns (about 4.29 s), so any statistic that lands on that value is a lower
 /// bound and says so with `>=`, whichever percentile it is.
@@ -318,12 +340,43 @@ fn fmt_wait(ns: u64) -> String {
     }
 }
 
+/// Nearest-rank percentile of an ascending, non-empty slice.
 fn percentile(sorted: &[u64], pct: f64) -> u64 {
     let rank = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-fn longest_delays(out: &mut String, dump: &Dump, gaps: &[TaskGap], opts: ReportOptions) {
+fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
+    #[derive(Default)]
+    struct Blocked<'a> {
+        comm: &'a str,
+        total_ns: u64,
+        uninterruptible_ns: u64,
+    }
+    let mut totals: HashMap<u32, Blocked> = HashMap::new();
+    let mut runnable = Vec::new();
+    for (gap, state) in dump.gaps_with_state() {
+        if gap.runnable {
+            runnable.push(gap);
+        } else {
+            let row = totals.entry(gap.pid).or_insert_with(|| Blocked {
+                comm: gap.comm,
+                ..Default::default()
+            });
+            row.total_ns += gap.duration_ns();
+            if state == Some(crate::event::TASK_UNINTERRUPTIBLE) {
+                row.uninterruptible_ns += gap.duration_ns();
+            }
+        }
+    }
+    // Only the top N waits need sorting. Blocked gaps are already aggregated.
+    let key = |g: &TaskGap<&str>| (Reverse(g.duration_ns()), g.pid, g.start_ns);
+    if runnable.len() > opts.top {
+        runnable.select_nth_unstable_by_key(opts.top, key);
+        runnable.truncate(opts.top);
+    }
+    runnable.sort_unstable_by_key(key);
+
     rule(out, "longest scheduler delays");
     if dump.runq_measured {
         out.push_str(
@@ -332,52 +385,45 @@ fn longest_delays(out: &mut String, dump: &Dump, gaps: &[TaskGap], opts: ReportO
     } else {
         out.push_str("  time a preempted task spent waiting to get its cpu back\n\n");
     }
-    let runnable: Vec<&TaskGap> = gaps.iter().filter(|g| g.runnable).collect();
-    if runnable.is_empty() {
-        out.push_str("  none: no runnable task waited for a cpu\n\n");
-        return;
+    if runnable.is_empty() && opts.top > 0 {
+        out.push_str("  none recorded\n");
     }
-    for g in runnable.iter().take(opts.top) {
+    for g in runnable {
         out.push_str(&format!(
             "  {:>10}  pid {:<8} {}\n",
             fmt_dur(g.duration_ns()),
             g.pid,
-            printable(&g.comm)
+            printable(g.comm)
         ));
     }
     out.push('\n');
-}
 
-fn busiest_blocked(out: &mut String, gaps: &[TaskGap], opts: ReportOptions) {
     rule(out, "most blocked time");
     out.push_str("  time tasks spent blocked, i.e. waiting on something other than a cpu\n\n");
-    let mut totals: HashMap<u32, (String, u64)> = HashMap::new();
-    for g in gaps.iter().filter(|g| !g.runnable) {
-        let e = totals.entry(g.pid).or_insert_with(|| (g.comm.clone(), 0));
-        e.1 += g.duration_ns();
-    }
-    let mut rows: Vec<(u32, String, u64)> = totals
-        .into_iter()
-        .map(|(pid, (comm, ns))| (pid, comm, ns))
-        .collect();
-    rows.sort_by_key(|r| (Reverse(r.2), r.0));
+    let mut rows: Vec<_> = totals.into_iter().collect();
+    rows.sort_unstable_by_key(|(pid, row)| (Reverse(row.total_ns), *pid));
     if rows.is_empty() {
         out.push_str("  none recorded\n\n");
         return;
     }
-    for (pid, comm, ns) in rows.iter().take(opts.top) {
-        let comm = printable(comm);
+    for (pid, row) in rows.iter().take(opts.top) {
+        let comm = printable(row.comm);
         out.push_str(&format!(
-            "  {:>10}  pid {:<8} {}\n",
-            fmt_dur(*ns),
-            pid,
-            comm
+            "  {:>10}  pid {pid:<8} {comm}",
+            fmt_dur(row.total_ns)
         ));
+        if row.uninterruptible_ns > 0 {
+            out.push_str(&format!(
+                "  ({} in uninterruptible sleep, D state)",
+                fmt_dur(row.uninterruptible_ns)
+            ));
+        }
+        out.push('\n');
     }
     out.push('\n');
 }
 
-fn per_cpu_table(out: &mut String, slices: &[OnCpuSlice]) {
+fn per_cpu_table(out: &mut String, slices: &[OnCpuSlice], filtered: bool) {
     rule(out, "per-cpu");
     // Every CPU is listed: --top limits rankings, and silently dropping
     // CPUs past 16 on a large box would hide the hot one.
@@ -394,6 +440,13 @@ fn per_cpu_table(out: &mut String, slices: &[OnCpuSlice]) {
     let mut rows: Vec<(u32, (u64, u64))> = per.into_iter().collect();
     rows.sort_by_key(|(cpu, _)| *cpu);
     for (cpu, (busy, observed)) in rows.iter() {
+        if filtered {
+            out.push_str(&format!(
+                "  cpu {cpu:<4} {:>10} on selected tasks\n",
+                fmt_dur(*busy)
+            ));
+            continue;
+        }
         let pct = if *observed == 0 {
             0.0
         } else {
@@ -705,6 +758,80 @@ mod tests {
         let r = render_report(&d);
         // 2 dropped out of 100 seen.
         assert!(r.contains("2.0% of events seen"), "got:\n{r}");
+    }
+
+    #[test]
+    fn loss_counts_cover_the_same_lifetime_and_include_lifecycle() {
+        let mut d = sample();
+        d.overhead.events_recorded = 8;
+        d.overhead.events_evicted = 90;
+        d.overhead.events_dropped_kernel = 2;
+        d.overhead.lifecycle_dropped_kernel = 3;
+        d.overhead.lifecycle_evicted = 7;
+        let r = render_report(&d);
+        assert!(r.contains("2.0% of events seen since attachment"));
+        assert!(r.contains("lifecycle evicted 7"));
+        assert!(r
+            .lines()
+            .any(|l| l.contains("lifecycle drops") && l.contains("3 WARNING")));
+    }
+
+    #[test]
+    fn filtered_output_does_not_claim_machine_wide_utilisation() {
+        let mut d = sample();
+        d.filter_pids = vec![1];
+        let report = render_report_with(
+            &d,
+            ReportOptions {
+                top: 10,
+                per_cpu: true,
+            },
+        );
+        assert!(report.contains("filtered to pids [1]"));
+        assert!(report.contains("on selected tasks"));
+        assert!(!report.contains("busy"));
+        assert!(!report.contains("task2"));
+    }
+
+    #[test]
+    fn a_wait_on_the_final_switch_is_ranked() {
+        let mut last = ev(NS, 0, 1, 2, 1);
+        last.runq_ns = 40_000_000;
+        let mut d = dump(vec![ev(0, 0, 0, 1, 0), last], NS);
+        d.runq_measured = true;
+        let report = render_report(&d);
+        let delays = section(&report, "longest scheduler delays", "most blocked time");
+        assert!(delays.contains("40.0ms  pid 2"));
+    }
+
+    #[test]
+    fn d_state_time_excludes_the_wait_for_a_cpu_and_interruptible_sleep() {
+        let mut wake = ev(2 * NS, 0, 2, 1, 1);
+        wake.runq_ns = 500_000_000;
+        let mut d = dump(
+            vec![
+                ev(0, 0, 0, 1, 0),
+                ev(NS, 0, 1, 2, 2),
+                wake,
+                ev(3 * NS, 0, 1, 2, 1),
+                ev(4 * NS, 0, 2, 1, 1),
+            ],
+            4 * NS,
+        );
+        d.runq_measured = true;
+        let report = render_report(&d);
+        let row = report
+            .lines()
+            .find(|l| l.contains("uninterruptible sleep"))
+            .unwrap();
+        assert!(row.contains("1.50s  pid 1"));
+        assert!(row.contains("500.0ms in uninterruptible sleep"));
+    }
+
+    #[test]
+    fn an_idle_trace_still_reports_utilisation() {
+        let d = dump(vec![ev(0, 0, 1, 0, 1)], NS);
+        assert!(render_report(&d).contains("cpu busy 0.0%, idle 100.0%"));
     }
 
     #[test]

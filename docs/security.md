@@ -23,9 +23,10 @@ or memory contents.
 The daemon neither listens on nor dials a network socket. It speaks
 line-delimited JSON over a local Unix socket, one request per connection.
 
-## The control socket is local, not private
+## Control socket access
 
-- The socket is mode `0666`, so any local user can run `blackbox status`.
+- The default socket is mode `0666`, so any local user can run `blackbox status`.
+  An explicit [private socket](operations.md#private-control-socket) uses mode `0600`.
 - `blackbox dump` and `blackbox stop` are restricted to the daemon's owner and
   root via `SO_PEERCRED` (the kernel-reported peer identity, which cannot be
   spoofed). Set `[ipc].restrict_mutations = false` to open them to every

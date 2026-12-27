@@ -1,0 +1,546 @@
+{
+  "schema_version": 3,
+  "generated_unix_ns": 1797859015483168084,
+  "clock_offset_ns": 1797859011987399742,
+  "trigger": {
+    "reason": "manual",
+    "detail": "requested via CLI"
+  },
+  "window": {
+    "start_monotonic_ns": 3262924592,
+    "end_monotonic_ns": 3487096777,
+    "start_unix_ns": 1797859015250324334,
+    "end_unix_ns": 1797859015474496519,
+    "span_ns": 224172185,
+    "truncated": true
+  },
+  "host": {
+    "hostname": "blackbox-test",
+    "kernel": "6.1.0-47-cloud-amd64",
+    "boot_id": "580700e1-18d6-4cdf-839b-ee072b8cb8db",
+    "uptime_ns": 3490000000
+  },
+  "overhead": {
+    "events_recorded": 48,
+    "events_evicted": 185,
+    "events_dropped_kernel": 0,
+    "lifecycle_recorded": 6,
+    "lifecycle_evicted": 0,
+    "lifecycle_dropped_kernel": 0
+  },
+  "events": [
+    {
+      "ts_ns": 3335123577,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3344657329,
+      "cpu": 0,
+      "prev_pid": 0,
+      "prev_comm": "swapper/0",
+      "prev_state": 0,
+      "next_pid": 124,
+      "next_comm": "busybox",
+      "runq_ns": 11119
+    },
+    {
+      "ts_ns": 3344723123,
+      "cpu": 0,
+      "prev_pid": 124,
+      "prev_comm": "busybox",
+      "prev_state": 32,
+      "next_pid": 0,
+      "next_comm": "swapper/0"
+    },
+    {
+      "ts_ns": 3344770903,
+      "cpu": 2,
+      "prev_pid": 0,
+      "prev_comm": "swapper/2",
+      "prev_state": 0,
+      "next_pid": 103,
+      "next_comm": "python3",
+      "runq_ns": 7695
+    },
+    {
+      "ts_ns": 3344817323,
+      "cpu": 2,
+      "prev_pid": 103,
+      "prev_comm": "python3",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/2"
+    },
+    {
+      "ts_ns": 3345232260,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 6311
+    },
+    {
+      "ts_ns": 3345252085,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3348033258,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 15,
+      "next_comm": "rcu_preempt",
+      "runq_ns": 6595
+    },
+    {
+      "ts_ns": 3348036729,
+      "cpu": 3,
+      "prev_pid": 15,
+      "prev_comm": "rcu_preempt",
+      "prev_state": 128,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3355315583,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 4421
+    },
+    {
+      "ts_ns": 3355325925,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3360056625,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 15,
+      "next_comm": "rcu_preempt",
+      "runq_ns": 4847
+    },
+    {
+      "ts_ns": 3360061484,
+      "cpu": 3,
+      "prev_pid": 15,
+      "prev_comm": "rcu_preempt",
+      "prev_state": 128,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3364054529,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 122,
+      "next_comm": "trigger-poller",
+      "runq_ns": 9212
+    },
+    {
+      "ts_ns": 3364069111,
+      "cpu": 3,
+      "prev_pid": 122,
+      "prev_comm": "trigger-poller",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3365414550,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 8855
+    },
+    {
+      "ts_ns": 3365437718,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3368087569,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 15,
+      "next_comm": "rcu_preempt",
+      "runq_ns": 6454
+    },
+    {
+      "ts_ns": 3368093627,
+      "cpu": 3,
+      "prev_pid": 15,
+      "prev_comm": "rcu_preempt",
+      "prev_state": 128,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3375515437,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 8106
+    },
+    {
+      "ts_ns": 3375534644,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3380050570,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 15,
+      "next_comm": "rcu_preempt",
+      "runq_ns": 2533
+    },
+    {
+      "ts_ns": 3380053542,
+      "cpu": 3,
+      "prev_pid": 15,
+      "prev_comm": "rcu_preempt",
+      "prev_state": 128,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3385599058,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 5696
+    },
+    {
+      "ts_ns": 3385606594,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3395707875,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 14401
+    },
+    {
+      "ts_ns": 3395735351,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3405821690,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 10928
+    },
+    {
+      "ts_ns": 3405843752,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3414169578,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 122,
+      "next_comm": "trigger-poller",
+      "runq_ns": 6404
+    },
+    {
+      "ts_ns": 3414181185,
+      "cpu": 3,
+      "prev_pid": 122,
+      "prev_comm": "trigger-poller",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3415931711,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 4332
+    },
+    {
+      "ts_ns": 3415953075,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3426071508,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 14527
+    },
+    {
+      "ts_ns": 3426097542,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3436225175,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 17343
+    },
+    {
+      "ts_ns": 3436252968,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3446334366,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 10234
+    },
+    {
+      "ts_ns": 3446353496,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3456445408,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 11440
+    },
+    {
+      "ts_ns": 3456471097,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3464294726,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 122,
+      "next_comm": "trigger-poller",
+      "runq_ns": 10995
+    },
+    {
+      "ts_ns": 3464307762,
+      "cpu": 3,
+      "prev_pid": 122,
+      "prev_comm": "trigger-poller",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3466718699,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 46126
+    },
+    {
+      "ts_ns": 3466851646,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3476958471,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 10641
+    },
+    {
+      "ts_ns": 3476980838,
+      "cpu": 3,
+      "prev_pid": 121,
+      "prev_comm": "bpf-collector",
+      "prev_state": 1,
+      "next_pid": 0,
+      "next_comm": "swapper/3"
+    },
+    {
+      "ts_ns": 3487096777,
+      "cpu": 3,
+      "prev_pid": 0,
+      "prev_comm": "swapper/3",
+      "prev_state": 0,
+      "next_pid": 121,
+      "next_comm": "bpf-collector",
+      "runq_ns": 10610
+    }
+  ],
+  "lifecycle": [
+    {
+      "ts_ns": 3262924592,
+      "kind": "fork",
+      "pid": 103,
+      "peer_pid": 123,
+      "value": 0,
+      "comm": "python3",
+      "name": "python3"
+    },
+    {
+      "ts_ns": 3263090189,
+      "kind": "exec",
+      "pid": 123,
+      "peer_pid": 123,
+      "value": 0,
+      "comm": "blackbox",
+      "name": "/v3/blackbox"
+    },
+    {
+      "ts_ns": 3263821342,
+      "kind": "exit",
+      "pid": 123,
+      "peer_pid": 0,
+      "value": 120,
+      "comm": "blackbox",
+      "name": ""
+    },
+    {
+      "ts_ns": 3264245167,
+      "kind": "fork",
+      "pid": 103,
+      "peer_pid": 124,
+      "value": 0,
+      "comm": "python3",
+      "name": "python3"
+    },
+    {
+      "ts_ns": 3264375173,
+      "kind": "exec",
+      "pid": 124,
+      "peer_pid": 124,
+      "value": 0,
+      "comm": "busybox",
+      "name": "/bin/busybox"
+    },
+    {
+      "ts_ns": 3344704826,
+      "kind": "exit",
+      "pid": 124,
+      "peer_pid": 0,
+      "value": 120,
+      "comm": "busybox",
+      "name": ""
+    }
+  ],
+  "runq_measured": true
+}

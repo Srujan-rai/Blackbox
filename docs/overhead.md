@@ -4,9 +4,11 @@ Blackbox is a tracer, so the fair question is not "is it free" — nothing that
 reads every context switch is free — but **what does it cost, and does that cost
 scale with the thing being traced?**
 
-This document is the answer for the current tree (lifecycle and wakeup
-tracepoints attached, run-queue latency measured), using a harness you can run
-yourself ([`scripts/bench.sh`](../scripts/bench.sh)). The short version:
+The live workload measurements below use
+[`scripts/bench.sh`](../scripts/bench.sh) with lifecycle and wakeup
+tracepoints attached. The following figures come from the December 18
+workstation run. The [December 21 VM run](#pid-filter-in-a-vm) measures
+the current PID filter separately.
 
 - **Cost scales with the context-switch rate, not with CPU load.** A
   compute-bound workload is essentially untouched (+0.2 % median). A workload
@@ -20,6 +22,38 @@ yourself ([`scripts/bench.sh`](../scripts/bench.sh)). The short version:
 These are numbers from a **shared, busy developer workstation**, not a quiet
 lab box. Treat the percentage deltas as indicative and the method as the
 deliverable. Reproduce it on hardware you control for numbers you can quote.
+
+## Offline reporting and dump memory
+
+The following local replay isolates userspace work. It used release builds
+of `3228d83` and the streaming implementation, with five alternating runs
+of each. The table shows median wall time and median peak resident memory
+from GNU `time`.
+
+| Operation | Earlier time | Streaming time | Earlier peak | Streaming peak |
+|---|---:|---:|---:|---:|
+| Perfetto export | 1.36 s | 0.25 s | 1,531 MiB | 86 MiB |
+| Text report | 0.25 s | 0.17 s | 168 MiB | 86 MiB |
+| Populate history and write a dump to tmpfs | 0.11 s | 0.10 s | 109 MiB | 67 MiB |
+
+The synthetic dump contained 250,000 switches across eight CPUs. Each CPU
+alternated between two tasks. Switches arrived every 10 µs across the
+machine, with measured waits cycling from 1 to 40,000 ns. The native JSON
+was 48.8 MiB. Both exports retained 200,000 CPU intervals with identical
+start times, PIDs and durations. The streaming export also retained the
+wait ending at the final switch-in.
+
+To measure reporting on a local incident, use the same file on each build
+and redirect output so terminal speed does not dominate.
+
+```sh
+cargo build --release --locked
+/usr/bin/time -f '%e s, %M KiB peak' target/release/blackbox report incident.json > /dev/null
+/usr/bin/time -f '%e s, %M KiB peak' target/release/blackbox report incident.json --perfetto > /dev/null
+```
+
+Live collection overhead and storage latency need separate measurements.
+The remaining sections cover the live collection benchmark.
 
 ## What we measured
 
@@ -75,6 +109,34 @@ about **0.2 µs per switch**, with no kernel drops.
 
 Daemon CPU: **20 ms over 3.99 s wall = 0.5 % of one core** (two 10 ms clock
 ticks, so treat it as approximate).
+
+## PID filter in a VM
+
+On December 21, 2026, the release build ran on Linux 7.0.0-14-generic
+in a four-vCPU KVM guest on the same i5-1135G7 host. Both ping-pong
+threads shared vCPU 0 to avoid variable inter-vCPU wakeup costs. The
+daemon ran on vCPUs 2–3. Each configuration used its own untraced
+baseline, a 50,000-round warmup per phase and seven measured runs of
+200,000 rounds per phase. Automatic pressure dumps were disabled during
+timing. The separate perf check saw about 600,000 context switches per
+100,000 rounds in both configurations.
+
+| Scope | Baseline median | Traced median | Median change | Daemon CPU, one core |
+|---|---:|---:|---:|---:|
+| Machine-wide | 3,411.25 ms | 4,033.30 ms | +18.24% | 1.88% |
+| `filter_pids = [999999]`, no matches | 3,027.82 ms | 3,013.79 ms | −0.46% | 0.09% |
+
+The filtered recording contained no switches. Its small negative median
+change is within ordinary variation. For example, untraced times in that
+phase ranged from 2,803 to 4,108 ms. The daemon used only two 10 ms CPU
+ticks in 21.53 seconds, so the CPU percentage is approximate. These
+figures describe the cost of rejecting unrelated switches. A selected
+task that switches frequently still generates records. Virtualization
+and CPU affinity differ from the workstation run above.
+
+Reproduce with `scripts/ci/kernel-vm.sh 7.0 bench` after the
+[VM setup](validation.md#live-kernel-matrix). The guest verifies the
+configured scope and the absence of switches in the filtered dump.
 
 ## Bugs this benchmark found
 
@@ -133,9 +195,9 @@ ships in the repo rather than a one-off number in a blog post.
 - **The PID filter (`[bpf].filter_pids`) is for high-switch hosts.** It removes
   the ring-buffer write, the userspace decode and the history entry for every
   task you did not list, which also makes the window last longer. The
-  tracepoint still fires on every switch, so that part of the cost remains. In
-  v0.2 a filter matching nothing left the `switch` workload +1.5 to +4.7 %
-  slower; it has not been re-measured since.
+  tracepoint still fires on every switch. A miss now skips reading both
+  command names and the previous task state. See the
+  [VM measurement](#pid-filter-in-a-vm) for the cost of a filter with no matches.
   It is a **pid** filter: coarse, fixed at startup, and only useful when you
   know which tasks you care about (see [Limitations](../README.md#limitations)).
 

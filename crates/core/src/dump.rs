@@ -154,6 +154,10 @@ pub struct Dump {
     /// known for preempted tasks, and a woken task's wait reads as blocked.
     #[serde(default)]
     pub runq_measured: bool,
+    /// Only listed tasks have a complete switch stream in filtered traces.
+    /// Older dumps have no scope metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filter_pids: Vec<u32>,
 }
 
 /// Host facts worth having next to every dump, since a trace without them is
@@ -182,28 +186,69 @@ impl Dump {
 
     /// Verify the record and rebuild the on-CPU intervals.
     pub fn slices(&self) -> Vec<crate::oncpu::OnCpuSlice> {
-        let events: Vec<SchedSwitch> = self
-            .events
-            .iter()
-            .map(|e| {
-                SchedSwitch::new(
-                    e.ts_ns,
-                    e.cpu,
-                    e.prev_pid,
-                    e.next_pid,
-                    e.prev_state,
-                    e.prev_comm.as_bytes(),
-                    e.next_comm.as_bytes(),
-                )
-                .with_runq(e.runq_ns)
-            })
-            .collect();
-        crate::oncpu::reconstruct(&events, self.window.end_monotonic_ns)
+        let events = self.events.iter().map(|e| {
+            SchedSwitch::new(
+                e.ts_ns,
+                e.cpu,
+                e.prev_pid,
+                e.next_pid,
+                e.prev_state,
+                e.prev_comm.as_bytes(),
+                e.next_comm.as_bytes(),
+            )
+            .with_runq(e.runq_ns)
+        });
+        crate::oncpu::reconstruct_switches(events, self.window.end_monotonic_ns, &self.filter_pids)
     }
 
-    /// Off-CPU gaps implied by the event stream.
+    pub(crate) fn tracks(&self, pid: u32) -> bool {
+        pid != crate::IDLE_PID && (self.filter_pids.is_empty() || self.filter_pids.contains(&pid))
+    }
+
+    /// Pair switch-outs and switch-ins by task, independently of CPU slices.
+    /// The last switch-in often ends the window and has no positive-duration
+    /// CPU slice. Its wait (including one that fired a trigger) is still real.
+    pub(crate) fn gaps_with_state(
+        &self,
+    ) -> impl Iterator<Item = (crate::oncpu::TaskGap<&str>, Option<i64>)> {
+        let mut off_cpu = std::collections::HashMap::new();
+        let mut lifecycle = self.lifecycle.iter().peekable();
+        self.events.iter().flat_map(move |ev| {
+            // A fork starts a new lifetime even when the child reuses a pid
+            // whose previous owner left the CPU within this window.
+            while let Some(life) = lifecycle.next_if(|life| life.ts_ns <= ev.ts_ns) {
+                if life.kind == crate::LifecycleKind::Fork {
+                    off_cpu.remove(&life.peer_pid);
+                }
+            }
+            if self.tracks(ev.prev_pid) {
+                off_cpu.insert(ev.prev_pid, ev);
+            }
+            let previous = off_cpu.remove(&ev.next_pid);
+            let wait = if self.tracks(ev.next_pid) {
+                u64::from(ev.runq_ns)
+            } else {
+                0
+            };
+            crate::oncpu::split_gap(
+                ev.next_pid,
+                &ev.next_comm,
+                previous.map(|e| (e.ts_ns, crate::is_runnable_state(e.prev_state))),
+                ev.ts_ns,
+                wait,
+            )
+            .map(move |gap| (gap, previous.map(|e| e.prev_state)))
+        })
+    }
+
+    /// Off-CPU gaps implied by the event stream, longest first.
     pub fn gaps(&self) -> Vec<crate::oncpu::TaskGap> {
-        crate::oncpu::gaps(&self.slices())
+        let mut gaps: Vec<_> = self
+            .gaps_with_state()
+            .map(|(gap, _)| gap.into_owned())
+            .collect();
+        crate::oncpu::sort_gaps(&mut gaps);
+        gaps
     }
 
     /// Reject anything that cannot be interpreted.
@@ -215,6 +260,13 @@ impl Dump {
             return Err(format!(
                 "unsupported schema_version {} (this build understands {}..={SCHEMA_VERSION})",
                 self.schema_version, MIN_SCHEMA_VERSION
+            ));
+        }
+        if self.filter_pids.len() > crate::config::MAX_FILTER_PIDS || self.filter_pids.contains(&0)
+        {
+            return Err(format!(
+                "filter_pids must contain at most {} nonzero thread IDs",
+                crate::config::MAX_FILTER_PIDS
             ));
         }
         if self.events.windows(2).any(|w| w[1].ts_ns < w[0].ts_ns) {
@@ -263,6 +315,7 @@ impl Dump {
             events,
             lifecycle,
             runq_measured: false,
+            filter_pids: Vec::new(),
         }
     }
 }
@@ -343,6 +396,53 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_can_span_both_edges_of_the_switch_history() {
+        let mut d = dump();
+        d.events = vec![ev(1_000, 0, 7, 0, 1), ev(6_000, 1, 0, 7, 0)];
+        d.events[1].runq_ns = 1_500;
+        d.runq_measured = true;
+        d.window.end_monotonic_ns = 6_000;
+        let gaps = d.gaps();
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(
+            (gaps[0].pid, gaps[0].runnable, gaps[0].duration_ns()),
+            (7, false, 3_500)
+        );
+        assert_eq!(
+            (gaps[1].pid, gaps[1].runnable, gaps[1].duration_ns()),
+            (7, true, 1_500)
+        );
+        assert!(d.slices().iter().all(|s| s.pid != 7));
+    }
+
+    #[test]
+    fn filtered_dumps_exclude_even_a_repeated_neighbour() {
+        let mut d = dump();
+        d.filter_pids = vec![1];
+        let back: Dump = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back.filter_pids, [1]);
+        assert_eq!(back.slices().len(), 2);
+        assert!(back.slices().iter().all(|s| s.pid == 1));
+        assert_eq!(back.gaps().len(), 1);
+        assert_eq!(back.gaps()[0].pid, 1);
+    }
+
+    #[test]
+    fn a_recycled_pid_does_not_inherit_a_wait_from_before_its_fork() {
+        let mut d = dump();
+        d.lifecycle.push(LifecycleEvent {
+            ts_ns: 15_000_000_000,
+            kind: crate::LifecycleKind::Fork,
+            pid: 2,
+            peer_pid: 1,
+            value: 0,
+            comm: "parent".into(),
+            name: "child".into(),
+        });
+        assert!(d.gaps().is_empty());
+    }
+
+    #[test]
     fn comms_survive_the_round_trip_through_strings() {
         let s = dump().slices();
         assert!(s.iter().all(|x| x.comm == "next"));
@@ -356,6 +456,15 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("unsupported schema_version"));
+    }
+
+    #[test]
+    fn validation_rejects_an_impossible_filter() {
+        let mut d = dump();
+        d.filter_pids = vec![0];
+        assert!(d.validate().is_err());
+        d.filter_pids = vec![1; crate::config::MAX_FILTER_PIDS + 1];
+        assert!(d.validate().is_err());
     }
 
     /// A dump exactly as the schema 1 writer produced it: no `lifecycle`, no

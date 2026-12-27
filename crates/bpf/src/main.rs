@@ -28,7 +28,7 @@ use aya_ebpf::helpers::gen::bpf_ktime_get_ns;
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_kernel_str_bytes,
 };
-use aya_ebpf::macros::{map, tracepoint};
+use aya_ebpf::macros::map;
 use aya_ebpf::maps::{Array, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::TracePointContext;
 use aya_ebpf::EbpfContext;
@@ -227,8 +227,30 @@ fn take_wait(pid: u32, now: u64) -> u32 {
     }
 }
 
-#[tracepoint]
-pub fn sched_switch(ctx: TracePointContext) -> u32 {
+// Aya's #[tracepoint] wrapper discards the handler result and returns 0.
+// That also suppresses delivery to perf listeners on the same tracepoint.
+// Return 1 on every path, including a PID mismatch or a full ring. Only
+// Blackbox's own output should depend on our filter.
+macro_rules! observe {
+    ($name:ident, $handler:ident) => {
+        #[unsafe(no_mangle)]
+        #[unsafe(link_section = "tracepoint")]
+        pub fn $name(ctx: *mut core::ffi::c_void) -> u32 {
+            $handler(TracePointContext::new(ctx));
+            1
+        }
+    };
+}
+
+observe!(sched_switch, on_switch);
+observe!(sched_wakeup, on_wakeup);
+observe!(sched_wakeup_new, on_wakeup);
+observe!(sched_process_fork, on_process_fork);
+observe!(sched_process_exec, on_process_exec);
+observe!(sched_process_exit, on_process_exit);
+
+#[inline(always)]
+fn on_switch(ctx: TracePointContext) {
     // The context is the whole trace event record, common header included, so
     // these offsets match
     //   /sys/kernel/tracing/events/sched/sched_switch/format
@@ -247,33 +269,33 @@ pub fn sched_switch(ctx: TracePointContext) -> u32 {
     // unwrap's panic path drags panic subprograms into the object, and aya
     // appends them after the program's final `exit`, which the verifier
     // rejects with "last insn is not an exit or jmp".
-    let prev_comm: [u8; 16] = match unsafe { ctx.read_at(8) } {
-        Ok(v) => v,
-        Err(_) => return 0,
-    };
     let prev_pid: u32 = match unsafe { ctx.read_at(24) } {
         Ok(v) => v,
-        Err(_) => return 0,
-    };
-    let prev_state: i64 = match unsafe { ctx.read_at(32) } {
-        Ok(v) => v,
-        Err(_) => return 0,
-    };
-    let next_comm: [u8; 16] = match unsafe { ctx.read_at(40) } {
-        Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
     let next_pid: u32 = match unsafe { ctx.read_at(56) } {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
 
-    // Apply the optional pid filter before doing any of the per-event work
-    // (timestamp, record build, output).
+    // Most switches on a filtered host may be unrelated. Skip three kernel
+    // reads (two task names and prev_state) as well as the output work.
     let filter = filter_count();
     if !listed(filter, prev_pid, next_pid) {
-        return 0;
+        return;
     }
+    let prev_comm: [u8; 16] = match unsafe { ctx.read_at(8) } {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let prev_state: i64 = match unsafe { ctx.read_at(32) } {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let next_comm: [u8; 16] = match unsafe { ctx.read_at(40) } {
+        Ok(v) => v,
+        Err(_) => return,
+    };
 
     let now = unsafe { bpf_ktime_get_ns() };
     // A task that leaves still runnable starts waiting now; the incoming
@@ -315,8 +337,6 @@ pub fn sched_switch(ctx: TracePointContext) -> u32 {
     if EVENTS.output(&ev, 0).is_err() {
         count_drop(DROP_SLOT_SCHED);
     }
-
-    0
 }
 
 /// Try to publish a lifecycle record. Failure (kernel-side ring full) drops it;
@@ -362,7 +382,7 @@ const WAKEUP_PID_DEFAULT: u32 = 24;
 /// the wait is reported on the switch that ends it, so wakeups cost a map
 /// write and no ring buffer traffic.
 #[inline(always)]
-fn on_wakeup(ctx: &TracePointContext) -> u32 {
+fn on_wakeup(ctx: TracePointContext) {
     let mut off = match WAKEUP_LAYOUT.get(0) {
         Some(o) => *o,
         None => 0,
@@ -372,26 +392,13 @@ fn on_wakeup(ctx: &TracePointContext) -> u32 {
     }
     let pid: u32 = match unsafe { ctx.read_at(off as usize) } {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
     // Under a pid filter, only waits that a kept switch can report matter.
     if !passes_filter(pid, pid) {
-        return 0;
+        return;
     }
     mark_runnable(pid, unsafe { bpf_ktime_get_ns() });
-    0
-}
-
-/// `sched_wakeup` -- a sleeping task was put on a run queue.
-#[tracepoint]
-pub fn sched_wakeup(ctx: TracePointContext) -> u32 {
-    on_wakeup(&ctx)
-}
-
-/// `sched_wakeup_new` -- a newly forked task was put on a run queue.
-#[tracepoint]
-pub fn sched_wakeup_new(ctx: TracePointContext) -> u32 {
-    on_wakeup(&ctx)
 }
 
 /// Where `child_pid` sits in the `sched_process_fork` record, written by the
@@ -413,8 +420,8 @@ const FORK_CHILD_PID_DEFAULT: u32 = 44;
 /// parent's (it is copied at fork; a later exec renames it). That leaves
 /// `child_pid` as the only field read from the record, at the offset the
 /// daemon resolved (see `FORK_LAYOUT`).
-#[tracepoint]
-pub fn sched_process_fork(ctx: TracePointContext) -> u32 {
+#[inline(always)]
+fn on_process_fork(ctx: TracePointContext) {
     let parent_pid = bpf_get_current_pid_tgid() as u32;
     let comm = match bpf_get_current_comm() {
         Ok(c) => c,
@@ -430,10 +437,10 @@ pub fn sched_process_fork(ctx: TracePointContext) -> u32 {
     }
     let child_pid: u32 = match unsafe { ctx.read_at(child_off as usize) } {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
     if !passes_filter(parent_pid, child_pid) {
-        return 0;
+        return;
     }
     emit_lifecycle(&Lifecycle {
         ts_ns: unsafe { bpf_ktime_get_ns() },
@@ -445,7 +452,6 @@ pub fn sched_process_fork(ctx: TracePointContext) -> u32 {
         comm,
         name: comm,
     });
-    0
 }
 
 /// `exec` — a process replaced its image. Offsets match
@@ -454,26 +460,26 @@ pub fn sched_process_fork(ctx: TracePointContext) -> u32 {
 ///   filename (__data_loc)            8
 ///   pid (pid_t)                     12
 ///   old_pid (pid_t)                 16
-#[tracepoint]
-pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
+#[inline(always)]
+fn on_process_exec(ctx: TracePointContext) {
     let filename_loc: u32 = match unsafe { ctx.read_at(8) } {
         Ok(v) => v,
         Err(_) => 0,
     };
     let pid: u32 = match unsafe { ctx.read_at(12) } {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
     let old_pid: u32 = match unsafe { ctx.read_at(16) } {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
     let comm = match bpf_get_current_comm() {
         Ok(c) => c,
         Err(_) => [0u8; 16],
     };
     if !passes_filter(pid, old_pid) {
-        return 0;
+        return;
     }
     emit_lifecycle(&Lifecycle {
         ts_ns: unsafe { bpf_ktime_get_ns() },
@@ -485,7 +491,6 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
         comm,
         name: read_data_loc_name(&ctx, filename_loc),
     });
-    0
 }
 
 /// `exit` — a task is exiting. Offsets match
@@ -494,25 +499,25 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
 ///   comm[16]                         8
 ///   pid (pid_t)                     24
 ///   prio (int)                      28
-#[tracepoint]
-pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
+#[inline(always)]
+fn on_process_exit(ctx: TracePointContext) {
     let comm: [u8; 16] = match unsafe { ctx.read_at(8) } {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
     let pid: u32 = match unsafe { ctx.read_at(24) } {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
     let prio: i32 = match unsafe { ctx.read_at(28) } {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => return,
     };
     // An exiting task will never be switched in again; drop any pending
     // enqueue so a recycled pid cannot inherit it.
     let _ = RUNQ.remove(&pid);
     if !passes_filter(pid, 0) {
-        return 0;
+        return;
     }
     emit_lifecycle(&Lifecycle {
         ts_ns: unsafe { bpf_ktime_get_ns() },
@@ -524,7 +529,6 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
         comm,
         name: [0u8; 16],
     });
-    0
 }
 
 #[panic_handler]

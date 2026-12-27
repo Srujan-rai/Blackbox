@@ -4,6 +4,7 @@
 An annotated copy lives in [`examples/config.toml`](../examples/config.toml).
 
 - A **missing** file at the default path means defaults.
+- A missing custom `--config` path is a startup error.
 - A **malformed** file is a startup error.
 - **Unknown keys are rejected**, so a typo never becomes a silent default.
 
@@ -43,9 +44,13 @@ timestamped_names = true
 
 ## Triggers
 
-`consecutive` is the hysteresis: a trigger needs N samples over its threshold
+`consecutive` must be at least 1. A trigger needs N samples at or above its threshold
 before it fires, and after firing it re-arms only once the reading drops back
 below the threshold. A sustained stall produces one dump, not one per sample.
+
+Use `enabled = false` to disable a trigger. Omitted fields keep their
+resource defaults. For example, `cpu = { consecutive = 2 }` keeps the 80%
+CPU pressure threshold.
 
 `oom` has no threshold or window: any advance of the kernel's `oom_kill`
 counter in `/proc/vmstat` fires it. The first reading after startup only sets
@@ -78,6 +83,10 @@ need the trace most. Raise `max_events` (memory grows at 64 B per event) or
 cut ingest with `filter_pids`; `max_seconds` only widens already-quiet
 windows.
 
+`blackbox status` shows the approximate span of retained switches in seconds.
+Both streams use the same time limit, so a quiet stream cannot extend a
+dump with stale events. If both streams go quiet, the window can become empty.
+
 ## Finding the BPF object
 
 The object is located by, in order:
@@ -106,6 +115,9 @@ kernel-side `FILTER` map before any tracepoint attaches.
 - Run-queue latency is measured only for listed tasks. The other side of a
   kept switch has `runq_ns` 0 (unmeasured): its earlier switches and wakeups
   were filtered out, so any wait computed for it would be wrong.
+- New dumps record the PID list. Reports and Perfetto use it to exclude
+  neighbouring tasks from CPU and wait statistics. A filtered report shows
+  the share of CPU time among the selected tasks.
 
 The tracepoints still fire either way. What the filter removes is the ingest,
 decode and history cost, which is most of the daemon's CPU (see
@@ -121,5 +133,7 @@ decode and history cost, which is most of the daemon's CPU (see
 - `blackbox dump -o PATH` writes exactly there (mode `0644`). The CLI resolves
   a relative `PATH` against your working directory, and only root or the
   daemon's owner may choose a path.
-- Retention (`keep_last`) only ever deletes `blackbox.json` and
-  `blackbox-*.json`, never other files in the directory.
+- `keep_last` must be positive. Omit it for unlimited retention. Retention
+  matches `blackbox.json` and `blackbox-<timestamp>.json` with an optional
+  numeric collision suffix such as `-1` before the extension. Keep unrelated
+  files with those exact names outside the dump directory.

@@ -211,20 +211,19 @@ impl LifecycleRing {
         }
     }
 
+    /// Make room before pushing so a full ring never doubles its allocation.
     pub fn push(&mut self, ev: LifecycleEvent) {
-        self.events.push_back(ev);
-        while self.events.len() > self.max_events {
+        if self.events.len() == self.max_events {
             self.events.pop_front();
             self.evicted += 1;
         }
-        loop {
-            let span = match (self.events.front(), self.events.back()) {
-                (Some(first), Some(last)) => last.ts_ns.saturating_sub(first.ts_ns),
-                _ => 0,
-            };
-            if span <= self.max_duration_ns || self.events.len() <= 1 {
-                return;
-            }
+        self.evict_before(ev.ts_ns.saturating_sub(self.max_duration_ns));
+        self.events.push_back(ev);
+    }
+
+    /// Advance the window even when this stream goes quiet.
+    pub fn evict_before(&mut self, cutoff_ns: u64) {
+        while self.events.front().is_some_and(|e| e.ts_ns < cutoff_ns) {
             self.events.pop_front();
             self.evicted += 1;
         }

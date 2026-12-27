@@ -11,7 +11,7 @@ is already on disk.
 [![Release](https://img.shields.io/github/v/release/Srujan-rai/Blackbox?sort=semver)](https://github.com/Srujan-rai/Blackbox/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Linux 5.15+](https://img.shields.io/badge/linux-5.15%2B-informational)
-![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)
+![Rust 1.87+](https://img.shields.io/badge/rust-1.87%2B-orange)
 
 [Website](https://srujan-rai.github.io/Blackbox/) ·
 [Quick start](#quick-start) ·
@@ -70,7 +70,8 @@ longest scheduler delays
   latency trigger, or `blackbox dump` on demand.
 - **Answers the real question.** Separates *scheduler latency* (runnable but
   waiting for a CPU) from *blocked time* (sleeping or waiting on I/O), and
-  ranks who was eating the CPU.
+  ranks who was eating the CPU. The blocked-time table breaks out waits
+  that began in uninterruptible sleep (D state).
 - **True run-queue latency.** Measures wakeup and preemption to switch-in in
   the kernel, `runqlat` style, and reports p50/p90/p99/max plus the tasks
   that waited longest.
@@ -109,7 +110,7 @@ sudo install -m644 examples/config.toml /etc/blackbox/config.toml
 <details>
 <summary><b>Build from source</b></summary>
 
-You need stable Rust, plus nightly with `rust-src` and a static
+You need stable Rust 1.87 or newer for the daemon, plus nightly with `rust-src` and a static
 [`bpf-linker`](https://github.com/aya-rs/bpf-linker) for the BPF crate.
 
 ```sh
@@ -154,7 +155,7 @@ conservative sandbox (`NoNewPrivileges`, `ProtectSystem`, `ProtectHome`).
 | Command | What it does |
 |---|---|
 | `blackbox start [--config PATH] [--foreground]` | Start the daemon (detached by default) |
-| `blackbox status` | Health, collection state, window counters, kernel drops, last trigger |
+| `blackbox status` | Health, collection state, switch history in seconds, kernel drops, last trigger |
 | `blackbox dump [-o FILE]` | Write a trace now, to the dump directory or `FILE` |
 | `blackbox report FILE [--perfetto] [--top N] [--per-cpu]` | Text report, or Perfetto JSON |
 | `blackbox stop` | Shut down cleanly: workers joined, socket and PID file removed |
@@ -262,6 +263,8 @@ Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md)
 | [Operations](docs/operations.md) | Running it for real, troubleshooting |
 | [Security](docs/security.md) | Privileges, what is recorded, socket access, dumps at rest |
 | [Overhead](docs/overhead.md) | Benchmark method and results |
+| [Validation](docs/validation.md) | Kernel matrix, historical traces and comparisons with runqlat and perf |
+| [Roadmap to 1.0](docs/roadmap-1.0.md) | Milestones, validation goals and compatibility commitments |
 | [BPF build notes](crates/bpf/BUILD_NOTES.md) | Why the BPF build flags are what they are |
 
 ## Development
@@ -283,7 +286,10 @@ crates/bpf      the tracepoint programs (own toolchain, outside the workspace)
 crates/bench    dependency-free workload for the benchmark
 ```
 
-CI runs fmt, clippy, tests and a BPF build on every push and pull request.
+CI runs formatting, Clippy, the test suite and an unprivileged daemon
+test on pull requests and pushes to `main`. It also boots four Linux
+kernels and checks live BPF collection. See [validation](docs/validation.md)
+to reproduce the checks locally.
 Tagged releases publish binaries, the BPF object and checksums.
 
 ## License

@@ -15,6 +15,27 @@ Loading and attaching the BPF program is the only privileged operation.
 `NOT attached` with a reason. A permissions problem and a missing object file
 produce different reasons, so the message tells you which one you have.
 
+## Private control socket
+
+Use `--socket PATH` on both programs to isolate a development daemon from
+the system service. Choose a new path inside a private directory you own.
+The daemon binds that path with mode `0600`, leaves existing files alone
+and skips the system PID file. The CLI uses only that socket for status,
+dump, start and stop. The usual paths still apply when the option is omitted.
+
+```sh
+work=$(mktemp -d)
+printf '[dump]\ndir = "%s/dumps"\n' "$work" > "$work/config.toml"
+blackboxd --no-bpf --socket "$work/control.sock" --config "$work/config.toml" &
+daemon=$!
+while [ ! -S "$work/control.sock" ] && kill -0 "$daemon" 2>/dev/null; do
+    sleep 0.05
+done
+blackbox --socket "$work/control.sock" status
+blackbox --socket "$work/control.sock" dump
+blackbox --socket "$work/control.sock" stop
+```
+
 ## Placement of the BPF object
 
 The daemon looks for the object in this order:
@@ -31,7 +52,9 @@ A *search* that finds nothing is not fatal: the daemon logs it, reports
 
 ## Tuning the window
 
-The retained window is `min(max_seconds, max_events)`. At roughly 500k
+Use the `switch history` line in `blackbox status` to see how much time
+your switches cover. At a steady rate, the window is approximately
+`min(max_seconds, max_events / switches_per_second)`. At roughly 500k
 events/second on an 8-CPU host, the default 250 000 events is only about half a
 second. If you need a longer window on a busy machine, raise `max_events`
 (each event is a 64-byte record plus queue overhead — 1M events is on the order

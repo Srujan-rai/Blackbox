@@ -7,8 +7,8 @@
 //!
 //! Doing this in userspace rather than keeping per-CPU state in BPF is
 //! deliberate. Kernel-side tracking would mean a per-CPU map that must stay
-//! coherent with the switch stream under concurrency; reconstructing afterwards
-//! is impossible to get wrong and costs nothing on the hot path.
+//! coherent with the switch stream under concurrency. Reconstructing afterwards
+//! keeps that work off the hot path.
 //!
 //! The payoff beyond "top CPU consumer" is the `prev_state` carried on each
 //! interval, which distinguishes scheduler latency from time genuinely blocked:
@@ -63,9 +63,9 @@ impl OnCpuSlice {
 
 /// A period when a task held no CPU, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskGap {
+pub struct TaskGap<S = String> {
     pub pid: u32,
-    pub comm: String,
+    pub comm: S,
     pub start_ns: u64,
     pub end_ns: u64,
     /// True when the task was runnable-but-not-running, which is scheduler
@@ -73,7 +73,7 @@ pub struct TaskGap {
     pub runnable: bool,
 }
 
-impl TaskGap {
+impl<S> TaskGap<S> {
     pub fn duration_ns(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns)
     }
@@ -90,73 +90,58 @@ impl TaskGap {
 /// switch. The resulting undercount is bounded by the window, and is reported
 /// as such rather than being papered over.
 pub fn reconstruct(events: &[SchedSwitch], window_end_ns: u64) -> Vec<OnCpuSlice> {
-    let mut by_cpu: HashMap<u32, Vec<&SchedSwitch>> = HashMap::new();
-    for ev in events {
-        by_cpu.entry(ev.cpu).or_default().push(ev);
+    reconstruct_switches(events.iter().copied(), window_end_ns, &[])
+}
+
+/// Pair switches as they arrive. Keep just one open slice per CPU instead of
+/// materialising both a decoded event array and a second index over it.
+pub(crate) fn reconstruct_switches(
+    events: impl Iterator<Item = SchedSwitch>,
+    window_end_ns: u64,
+    filter_pids: &[u32],
+) -> Vec<OnCpuSlice> {
+    #[derive(Default)]
+    struct CpuState {
+        running: Option<OnCpuSlice>,
+        previous: Option<OnCpuSlice>,
     }
 
-    let mut out = Vec::new();
-    for (cpu, evs) in by_cpu {
-        // The task currently occupying this CPU, since when, and how long it
-        // waited on the run queue before getting it.
-        let mut current: Option<(u32, String, u64, Option<u64>)> = None;
-        let mut prev_slice: Option<OnCpuSlice> = None;
-
-        for ev in evs {
-            // Close whatever was running on this CPU at the moment of the switch.
-            if let Some((pid, comm, start, runq_ns)) = current.take() {
-                if start <= ev.ts_ns {
-                    push_slice(
-                        &mut out,
-                        &mut prev_slice,
-                        OnCpuSlice {
-                            pid,
-                            comm,
-                            cpu,
-                            start_ns: start,
-                            end_ns: ev.ts_ns,
-                            end_state: Some(ev.prev_state),
-                            runq_ns,
-                        },
-                    );
-                }
-                // start > ev.ts_ns means out-of-order delivery within a CPU;
-                // dropping the interval is better than inventing a negative one.
+    let mut cpus = HashMap::<u32, CpuState>::new();
+    let mut out = Vec::with_capacity(events.size_hint().0);
+    for ev in events {
+        let state = cpus.entry(ev.cpu).or_default();
+        if let Some(mut slice) = state.running.take() {
+            // A mismatch proves there was an unobserved switch. Neither
+            // its duration nor the outgoing state belongs to this task.
+            if slice.pid == ev.prev_pid && slice.start_ns <= ev.ts_ns {
+                slice.end_ns = ev.ts_ns;
+                slice.end_state = Some(ev.prev_state);
+                push_slice(&mut out, &mut state.previous, slice);
             }
-            current = Some((
-                ev.next_pid,
-                ev.next_comm_str().to_owned(),
-                ev.ts_ns,
-                ev.runq_wait_ns(),
-            ));
         }
-
-        // The trailing task was never switched out: close it at the window edge.
-        if let Some((pid, comm, start, runq_ns)) = current {
-            let end = window_end_ns.max(start);
-            push_slice(
-                &mut out,
-                &mut prev_slice,
-                OnCpuSlice {
-                    pid,
-                    comm,
-                    cpu,
-                    start_ns: start,
-                    end_ns: end,
-                    end_state: None,
-                    runq_ns,
-                },
-            );
+        // The unlisted side of a filtered switch has an incomplete timeline,
+        // even when the same neighbour happens to appear on both sides.
+        if filter_pids.is_empty() || filter_pids.contains(&ev.next_pid) {
+            state.running = Some(OnCpuSlice {
+                pid: ev.next_pid,
+                comm: ev.next_comm_str().to_owned(),
+                cpu: ev.cpu,
+                start_ns: ev.ts_ns,
+                end_ns: window_end_ns,
+                end_state: None,
+                runq_ns: ev.runq_wait_ns(),
+            });
         }
-
-        // The pending slice exists only so consecutive fragments of one task
-        // can merge; it must be flushed before moving to the next CPU.
-        if let Some(last) = prev_slice.take() {
+    }
+    for mut state in cpus.into_values() {
+        if let Some(slice) = state.running {
+            push_slice(&mut out, &mut state.previous, slice);
+        }
+        if let Some(last) = state.previous {
             out.push(last);
         }
     }
-
-    out.sort_by_key(|s| (s.start_ns, s.cpu));
+    out.sort_unstable_by_key(|s| (s.start_ns, s.cpu));
     out
 }
 
@@ -210,56 +195,81 @@ pub fn gaps(slices: &[OnCpuSlice]) -> Vec<TaskGap> {
     for (pid, mut v) in per_pid {
         v.sort_by_key(|s| s.start_ns);
         let Some(&first) = v.first() else { continue };
-        let comm = first.comm.clone();
-        let gap = |start_ns: u64, end_ns: u64, runnable: bool| TaskGap {
-            pid,
-            comm: comm.clone(),
-            start_ns,
-            end_ns,
-            runnable,
-        };
-
-        if let Some(wait) = first.runq_ns.filter(|w| *w > 0) {
-            out.push(gap(
-                first.start_ns.saturating_sub(wait),
-                first.start_ns,
-                true,
-            ));
-        }
-
-        // Compare against the latest-ending slice so far, not just the
-        // previous one: a slice that overlaps (clock skew across CPUs during
-        // a migration) must not hide behind a shorter neighbour and open a
-        // phantom gap.
         let mut latest = first;
+        out.extend(
+            split_gap(
+                pid,
+                &first.comm,
+                None,
+                first.start_ns,
+                first.runq_ns.unwrap_or(0),
+            )
+            .map(TaskGap::into_owned),
+        );
+        // Overlapping slices must not open a phantom gap behind a shorter
+        // neighbour. Always compare against the latest end so far.
         for &b in &v[1..] {
-            if b.start_ns > latest.end_ns {
-                let (start, end) = (latest.end_ns, b.start_ns);
-                if latest.was_preempted() {
-                    out.push(gap(start, end, true));
-                } else {
-                    // Blocked, then (if measured) runnable for the tail. The
-                    // wait cannot exceed the gap; if it reads longer (clock
-                    // skew, or a wakeup racing the switch-out), the whole gap
-                    // was spent runnable.
-                    let wait = b.runq_ns.unwrap_or(0).min(end - start);
-                    let woken_at = end - wait;
-                    if woken_at > start {
-                        out.push(gap(start, woken_at, false));
-                    }
-                    if wait > 0 {
-                        out.push(gap(woken_at, end, true));
-                    }
-                }
-            }
+            out.extend(
+                split_gap(
+                    pid,
+                    &b.comm,
+                    Some((latest.end_ns, latest.was_preempted())),
+                    b.start_ns,
+                    b.runq_ns.unwrap_or(0),
+                )
+                .map(TaskGap::into_owned),
+            );
             if b.end_ns >= latest.end_ns {
                 latest = b;
             }
         }
     }
-    // pid and start break ties so reports render deterministically.
-    out.sort_by_key(|g| (Reverse(g.duration_ns()), g.pid, g.start_ns));
+    sort_gaps(&mut out);
     out
+}
+
+pub(crate) fn sort_gaps(gaps: &mut [TaskGap]) {
+    gaps.sort_unstable_by_key(|g| (Reverse(g.duration_ns()), g.pid, g.start_ns));
+}
+
+impl TaskGap<&str> {
+    pub(crate) fn into_owned(self) -> TaskGap {
+        TaskGap {
+            pid: self.pid,
+            comm: self.comm.to_owned(),
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
+            runnable: self.runnable,
+        }
+    }
+}
+
+/// A known switch-out supplies the start and state. With no switch-out,
+/// a measured wait is still evidence of a runnable interval. Borrow the
+/// name so reports and exports need no allocation per gap.
+pub(crate) fn split_gap(
+    pid: u32,
+    comm: &str,
+    previous: Option<(u64, bool)>,
+    end: u64,
+    wait: u64,
+) -> impl Iterator<Item = TaskGap<&str>> {
+    let wake = end.saturating_sub(wait);
+    let (start, preempted) = previous.unwrap_or((wake, false));
+    let runnable_at = if preempted { start } else { wake.max(start) };
+    let gap = |start_ns, end_ns, runnable| TaskGap {
+        pid,
+        comm,
+        start_ns,
+        end_ns,
+        runnable,
+    };
+    [
+        (start < runnable_at).then(|| gap(start, runnable_at, false)),
+        (runnable_at < end).then(|| gap(runnable_at, end, true)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -377,6 +387,19 @@ mod tests {
     #[test]
     fn empty_input_yields_no_slices() {
         assert!(reconstruct(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn a_missing_switch_does_not_charge_unknown_time_to_the_previous_task() {
+        let events = [
+            ev(0, 0, 0, 42, 0),
+            ev(NS, 0, 42, 4, 1),
+            // The switch away from task 4 is missing.
+            ev(4 * NS, 0, 8, 42, 0),
+        ];
+        let slices = reconstruct(&events, 5 * NS);
+        assert_eq!(slices.len(), 2);
+        assert!(slices.iter().all(|s| s.pid == 42 && s.duration_ns() == NS));
     }
 
     #[test]
