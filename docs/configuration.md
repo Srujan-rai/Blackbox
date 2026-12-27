@@ -12,7 +12,7 @@ An annotated copy lives in [`examples/config.toml`](../examples/config.toml).
 
 ```toml
 [history]
-max_events  = 250000      # hard cap on retained events (~16 MB at 64 B each)
+max_events  = 250000      # hard cap on retained events (~18 MB at 72 B per switch)
 max_seconds = 30          # cap on the window's width
 
 [pressure]
@@ -35,7 +35,8 @@ timestamped_names = true
 
 [bpf]
 # object_path = "/usr/local/lib/blackbox/blackbox-bpf.o"
-# filter_pids = [1234, 5678]   # trace only these pids (max 32); empty = all
+# filter_pids = [1234, 5678]   # individual thread IDs
+# filter_tgids = [1234]        # alternatively, whole processes
 
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
@@ -73,13 +74,13 @@ the report first.
   measure them, it never fires; the daemon logs that at startup.
 - A wait is counted when the task finally runs, so a task still stuck in the
   queue does not count yet.
-- With `filter_pids` set, only the listed tasks' waits count.
+- With either filter set, only selected threads contribute waits.
 
 ## History window
 
 The retained trace is `min(max_events / event_rate, max_seconds)` wide. At
 500k switches/s the default cap holds only ~0.5 s, which is exactly when you
-need the trace most. Raise `max_events` (memory grows at 64 B per event) or
+need the trace most. Raise `max_events` (memory grows at 72 B per switch) or
 cut ingest with `filter_pids`; `max_seconds` only widens already-quiet
 windows.
 
@@ -100,9 +101,37 @@ The object is located by, in order:
 If nothing is found, the daemon logs why, reports `bpf_attached: false` in
 `blackbox status`, and keeps serving status and trigger dumps.
 
+## Process filter
+
+Set `[bpf].filter_tgids` to host process IDs, also called thread group
+IDs (TGIDs). For example, to trace every thread of two processes that
+run the same binary, set the following in the daemon config and restart it.
+
+```toml
+[bpf]
+filter_tgids = [1234, 5678]
+```
+
+Blackbox checks both sides of a switch at the time it happens. This
+includes workers that started before the daemon and workers that exit
+before a dump. New threads are included automatically. A fork from a
+selected process appears in its lifecycle, but a child process has its own
+TGID and needs its own entry to collect its CPU history.
+
+The list accepts up to 32 nonzero IDs. Set only one of `filter_tgids` and
+`filter_pids`. Leave both empty for machine-wide collection. IDs are
+numeric and fixed until restart. A different process reusing a selected
+ID will also match. A service restarting with a different process ID
+requires a config update and daemon restart.
+
+Process filtering needs kernel BTF and a matching BPF object. If either
+is unavailable the daemon reports the failure in `blackbox status` and
+leaves collection disabled. [Schema 4](dump-format.md#process-scoped-traces)
+preserves the process IDs for offline reports.
+
 ## PID filter
 
-`[bpf].filter_pids` (up to 32 pids; empty = every process) is written into the
+`[bpf].filter_pids` (up to 32 thread IDs) is written into the
 kernel-side `FILTER` map before any tracepoint attaches.
 
 - A `sched_switch` record is kept when **either** side of the switch is listed.
@@ -111,7 +140,7 @@ kernel-side `FILTER` map before any tracepoint attaches.
 - pid `0` (the idle task) is rejected: it sits on one side of most switches
   and would quietly turn the filter back into machine-wide tracing.
 - Entries are kernel **thread** ids. Listing a multi-threaded process's pid
-  traces its main thread only; list each thread id you care about.
+  traces its main thread only. Use `filter_tgids` for all threads.
 - Run-queue latency is measured only for listed tasks. The other side of a
   kept switch has `runq_ns` 0 (unmeasured): its earlier switches and wakeups
   were filtered out, so any wait computed for it would be wrong.

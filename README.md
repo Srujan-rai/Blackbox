@@ -63,8 +63,10 @@ longest scheduler delays
 ## Highlights
 
 - **Always recording.** A bounded window of the last *N* seconds of
-  `sched_switch` and fork/exec/exit events, with memory capped at 64 B per
-  event.
+  `sched_switch` and fork/exec/exit events.
+- **Follow an entire process.** Set [`filter_tgids`](docs/configuration.md#process-filter)
+  to capture existing and future threads of a process. Reports show CPU
+  totals by process and Perfetto groups worker tracks by process ID.
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with
   hysteresis (no dump storms), an OOM-kill trigger, an optional run-queue
   latency trigger, or `blackbox dump` on demand.
@@ -169,7 +171,7 @@ Defaults work out of the box. The settings you are most likely to touch:
 
 ```toml
 [history]
-max_events  = 250000    # window size; ~16 MB. Raise it on busy hosts
+max_events  = 250000    # window size; ~18 MB for switches. Raise it on busy hosts
 max_seconds = 30
 
 [pressure]
@@ -179,7 +181,8 @@ memory = { enabled = true, threshold_pct = 20.0, consecutive = 4 }
 keep_last = 10          # retention
 
 [bpf]
-# filter_pids = [1234]  # trace only these pids to cut overhead
+# filter_pids = [1234]   # individual thread IDs
+# filter_tgids = [1234]  # alternatively, all threads in this process
 ```
 
 See [docs/configuration.md](docs/configuration.md) for every option.
@@ -214,7 +217,7 @@ Two decisions shape everything else:
    continuously. The honest consequence: history exists only while
    `blackboxd` is running.
 2. **All the hard logic is plain, testable Rust.** The BPF side only stamps a
-   CPU id, times run-queue waits and copies fixed 64-byte records. Interval reconstruction, latency
+   CPU id, times run-queue waits and copies fixed-size records. Interval reconstruction, latency
    classification, PSI hysteresis and reporting live in `blackbox-core`,
    which runs without privileges.
 
@@ -237,7 +240,7 @@ switch rate, not CPU load.
 | Compute-bound workload | +0.2% (noise) |
 | Nothing but context switches (worst case) | +20%, about 0.2 µs per switch; daemon 2.2% of one core |
 | Light desktop use (~10k switches/s) | daemon 0.5% of one core |
-| Memory | ~55 MB RSS with BPF attached; history capped at `max_events x 64 B` |
+| Memory | Switch history holds up to `max_events x 72 B` of records plus queue overhead |
 
 Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md).
 

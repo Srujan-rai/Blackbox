@@ -4,7 +4,7 @@ Blackbox is three pieces with one job each:
 
 | Piece | Runs as | Responsibility |
 |---|---|---|
-| `blackbox-bpf` | kernel (BPF) | Observe `sched_switch` and the process lifecycle (fork/exec/exit), stamp a CPU id, copy fixed 64-byte records into two ring buffers. Nothing else. |
+| `blackbox-bpf` | kernel (BPF) | Observe `sched_switch` and the process lifecycle (fork/exec/exit), stamp a CPU id, copy fixed-size records into two ring buffers. Nothing else. |
 | `blackboxd` | userspace daemon | Drain the ring buffers into bounded history windows, poll PSI + the OOM counter, answer the control socket, write dumps. |
 | `blackbox-core` | library | All analysis and formatting: interval reconstruction, PSI hysteresis, lifecycle decoding, dump schema, reports. |
 
@@ -150,7 +150,7 @@ and intervals cannot be rebuilt per CPU without it.
 
 ## Sharing tracepoints with perf
 
-Each BPF entry point returns 1 after its handler finishes, including when
+Each formatted tracepoint entry point returns 1 after its handler finishes, including when
 a PID filter skips the event or a ring buffer fills. Returning zero in
 these programs also suppresses events for other perf listeners attached
 to that tracepoint. The default Aya tracepoint wrapper used by earlier
@@ -159,11 +159,28 @@ counters for all six hooks to catch a regression.
 
 ## Wire format
 
-The BPF struct and `blackbox_core::event::SchedSwitch` must stay byte-identical.
-The BPF crate asserts `size_of::<SchedSwitch>() == 64` at compile time; the
-userspace decoder rejects any record whose length is not exactly 64 rather than
-padding or truncating, because a short record would silently misparse every
-following field.
+The BPF program emits 64-byte switch records for machine-wide and
+thread-filtered collection. Process filtering appends two 32-bit TGIDs
+to the same layout, for 72 bytes. The collector accepts only the expected
+length for its active mode. In userspace each switch occupies 72 bytes,
+with both TGIDs zero for the basic mode.
+
+### Process filtering
+
+For `filter_tgids`, the daemon reads the kernel BTF once at startup. It
+obtains the offsets of `pid`, `tgid`, `comm`, `__state` and `exit_state`
+in `task_struct` and checks field sizes. The raw switch and wakeup hooks
+can then read the actual target tasks. The process calling a wakeup often
+belongs to a different thread group from the one it wakes.
+
+The switch hook uses the kernel's saved outgoing state when the BTF
+prototype provides it. A separate hook for older kernels reads the task
+state directly. Both convert it to the state reported by a formatted
+switch. The lifecycle hooks use the executing task's TGID and store it in
+the formerly reserved word at offset 28. The same filter array holds
+either TIDs or TGIDs for the duration of an attachment.
+
+### Formatted scheduler records
 
 The tracepoint record itself includes the kernel's 8-byte `trace_entry` common
 header, so payload offsets are `prev_comm` 8, `prev_pid` 24, `prev_state` 32,

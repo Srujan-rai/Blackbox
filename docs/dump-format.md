@@ -1,6 +1,7 @@
 # Dump format
 
-Dumps are native JSON with `schema_version: 3` (v1 and v2 traces still load). They
+Machine-wide and thread-filtered recordings use JSON schema 3. Process
+filters use schema 4. The reader accepts versions 1 through 4. All dumps
 are self-describing, so a trace from last week is still interpretable without
 the machine it came from.
 
@@ -12,9 +13,23 @@ the machine it came from.
 | `host` | hostname, kernel release, boot id, uptime at dump time |
 | `clock_offset_ns` | `CLOCK_REALTIME - CLOCK_MONOTONIC`; add it to an event timestamp for wall-clock time |
 | `events` | the `sched_switch` records, with raw monotonic ns timestamps. `runq_ns` (schema 3, omitted when 0) is how long `next_pid` waited on a run queue before this switch |
-| `filter_pids` | Optional list of traced thread IDs. Older dumps lack this field even if recording used a filter. Readers assume unfiltered collection when it is absent. |
+| `filter_pids` | Optional list of traced thread IDs. When both filters are absent, readers assume machine-wide collection. Older dumps can lack this field even when recorded with a filter. |
 | `runq_measured` | `true` when the recording object measured run-queue latency. `false` (or absent) means woken tasks' waits are folded into blocked time. New in schema 3 |
 | `lifecycle` | fork/exec/exit events with `kind`, `pid`, `peer_pid`, optional `value` (exit priority), `comm` and `name` (child comm on fork, executed path on exec). New in schema 2 |
+
+## Process-scoped traces
+
+Schema 4 adds a nonempty `filter_tgids` array of host process IDs. Each
+switch carries `prev_tgid` and `next_tgid` alongside the existing thread
+IDs `prev_pid` and `next_pid`. An omitted TGID means idle (ID zero).
+Each lifecycle record carries its subject's `tgid`, the parent's for a
+fork. Each switch must involve at least one selected process.
+
+The other side may belong to an unrelated process. Only selected threads
+contribute to CPU and wait statistics. An older reader rejects version 4
+because interpreting it as a complete machine-wide trace could attribute
+time to those neighbours. Perfetto uses the TGID as `pid` and the thread ID
+as `tid`.
 
 ## Reading `prev_state`
 
@@ -41,7 +56,8 @@ count it as idle time instead of as a consumer or a delay.
 
 `blackbox report` validates the schema and event ordering before rendering.
 
-Drops and evictions are cumulative since attachment. The reported switch
+Drops and evictions are cumulative since attachment. Process mode counts
+failed task reads as lost switches alongside ring overflow. The reported switch
 drop rate is `dropped / (recorded + evicted + dropped)`. The report lists
 lifecycle losses separately. A dropped event can make the duration of an
 interval uncertain. Blackbox skips intervals where the outgoing PID differs

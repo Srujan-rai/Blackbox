@@ -23,6 +23,10 @@ use serde::{Deserialize, Serialize};
 /// Older dumps still load; they simply have no run-queue measurements.
 pub const SCHEMA_VERSION: u32 = 3;
 
+/// Only process-scoped dumps require this version. Older readers would
+/// mistakenly count the unselected side of a switch as a complete stream.
+pub const PROCESS_SCHEMA_VERSION: u32 = 4;
+
 /// The oldest schema this build can still read.
 pub const MIN_SCHEMA_VERSION: u32 = 1;
 
@@ -47,9 +51,13 @@ pub struct DumpEvent {
     /// absent in dumps before schema 3.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runq_ns: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prev_tgid: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_tgid: u32,
 }
 
-fn is_zero(v: &u32) -> bool {
+pub(crate) fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
@@ -64,6 +72,8 @@ impl From<&SchedSwitch> for DumpEvent {
             next_pid: ev.next_pid,
             next_comm: ev.next_comm_str().to_owned(),
             runq_ns: ev.runq_ns,
+            prev_tgid: ev.prev_tgid,
+            next_tgid: ev.next_tgid,
         }
     }
 }
@@ -105,9 +115,8 @@ pub struct OverheadInfo {
     pub events_recorded: u64,
     /// Events dropped from the front because our own window was full.
     pub events_evicted: u64,
-    /// Events the *kernel* ring buffer dropped because the daemon could not
-    /// drain fast enough. This is the one that matters: it means the trace has
-    /// holes and per-task totals may undercount.
+    /// Switches lost to kernel ring overflow or failed process metadata
+    /// reads. The trace has holes and per-task totals may undercount.
     pub events_dropped_kernel: u64,
     /// Lifecycle events (fork/exec/exit) currently retained. Added in schema 2.
     #[serde(default)]
@@ -158,6 +167,9 @@ pub struct Dump {
     /// Older dumps have no scope metadata.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filter_pids: Vec<u32>,
+    /// Process-scoped recordings carry the TGID of each side at switch time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filter_tgids: Vec<u32>,
 }
 
 /// Host facts worth having next to every dump, since a trace without them is
@@ -197,12 +209,20 @@ impl Dump {
                 e.next_comm.as_bytes(),
             )
             .with_runq(e.runq_ns)
+            .with_tgids(e.prev_tgid, e.next_tgid)
         });
-        crate::oncpu::reconstruct_switches(events, self.window.end_monotonic_ns, &self.filter_pids)
+        crate::oncpu::reconstruct_switches(
+            events,
+            self.window.end_monotonic_ns,
+            &self.filter_pids,
+            &self.filter_tgids,
+        )
     }
 
-    pub(crate) fn tracks(&self, pid: u32) -> bool {
-        pid != crate::IDLE_PID && (self.filter_pids.is_empty() || self.filter_pids.contains(&pid))
+    pub(crate) fn tracks(&self, pid: u32, tgid: u32) -> bool {
+        pid != crate::IDLE_PID
+            && (self.filter_pids.is_empty() || self.filter_pids.contains(&pid))
+            && (self.filter_tgids.is_empty() || self.filter_tgids.contains(&tgid))
     }
 
     /// Pair switch-outs and switch-ins by task, independently of CPU slices.
@@ -221,17 +241,20 @@ impl Dump {
                     off_cpu.remove(&life.peer_pid);
                 }
             }
-            if self.tracks(ev.prev_pid) {
+            if self.tracks(ev.prev_pid, ev.prev_tgid) {
                 off_cpu.insert(ev.prev_pid, ev);
             }
-            let previous = off_cpu.remove(&ev.next_pid);
-            let wait = if self.tracks(ev.next_pid) {
+            let previous = off_cpu
+                .remove(&ev.next_pid)
+                .filter(|e| e.prev_tgid == ev.next_tgid);
+            let wait = if self.tracks(ev.next_pid, ev.next_tgid) {
                 u64::from(ev.runq_ns)
             } else {
                 0
             };
             crate::oncpu::split_gap(
                 ev.next_pid,
+                ev.next_tgid,
                 &ev.next_comm,
                 previous.map(|e| (e.ts_ns, crate::is_runnable_state(e.prev_state))),
                 ev.ts_ns,
@@ -256,11 +279,45 @@ impl Dump {
     /// Called on load so a corrupt or foreign file fails with a clear message
     /// instead of producing a plausible-looking but wrong report.
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version > SCHEMA_VERSION || self.schema_version < MIN_SCHEMA_VERSION {
+        if self.schema_version > PROCESS_SCHEMA_VERSION || self.schema_version < MIN_SCHEMA_VERSION
+        {
             return Err(format!(
-                "unsupported schema_version {} (this build understands {}..={SCHEMA_VERSION})",
+                "unsupported schema_version {} (this build understands {}..={PROCESS_SCHEMA_VERSION})",
                 self.schema_version, MIN_SCHEMA_VERSION
             ));
+        }
+        if self.schema_version == PROCESS_SCHEMA_VERSION {
+            if self.filter_tgids.is_empty()
+                || self.filter_tgids.len() > crate::config::MAX_FILTER_PIDS
+                || self.filter_tgids.contains(&0)
+                || !self.filter_pids.is_empty()
+            {
+                return Err("invalid process filter in schema 4".into());
+            }
+            if self
+                .lifecycle
+                .iter()
+                .any(|e| !self.filter_tgids.contains(&e.tgid))
+            {
+                return Err("lifecycle event outside selected thread groups".into());
+            }
+            if self.events.iter().any(|e| {
+                (e.prev_pid == 0) != (e.prev_tgid == 0)
+                    || (e.next_pid == 0) != (e.next_tgid == 0)
+                    || (e.runq_ns != 0 && !self.tracks(e.next_pid, e.next_tgid))
+                    || (!self.tracks(e.prev_pid, e.prev_tgid)
+                        && !self.tracks(e.next_pid, e.next_tgid))
+            }) {
+                return Err("missing or inconsistent thread group in process-scoped switch".into());
+            }
+        } else if !self.filter_tgids.is_empty()
+            || self.lifecycle.iter().any(|e| e.tgid != 0)
+            || self
+                .events
+                .iter()
+                .any(|e| e.prev_tgid != 0 || e.next_tgid != 0)
+        {
+            return Err("process scope requires schema 4".into());
         }
         if self.filter_pids.len() > crate::config::MAX_FILTER_PIDS || self.filter_pids.contains(&0)
         {
@@ -316,6 +373,7 @@ impl Dump {
             lifecycle,
             runq_measured: false,
             filter_pids: Vec::new(),
+            filter_tgids: Vec::new(),
         }
     }
 }
@@ -334,6 +392,8 @@ mod tests {
             next_pid: next,
             next_comm: "next".into(),
             runq_ns: 0,
+            prev_tgid: 0,
+            next_tgid: 0,
         }
     }
 
@@ -416,6 +476,95 @@ mod tests {
     }
 
     #[test]
+    fn process_scope_retains_workers_and_excludes_neighbours_from_both_views() {
+        let mut d = dump();
+        d.schema_version = PROCESS_SCHEMA_VERSION;
+        d.filter_tgids = vec![55];
+        d.runq_measured = true;
+        for event in &mut d.events {
+            event.prev_tgid = if event.prev_pid == 1 { 55 } else { 77 };
+            event.next_tgid = if event.next_pid == 1 { 55 } else { 77 };
+            event.runq_ns = if event.next_pid == 1 { 4000 } else { 0 };
+        }
+        let d: Dump = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        d.validate().unwrap();
+        let slices = d.slices();
+        assert_eq!(slices.len(), 2);
+        assert!(slices.iter().all(|s| s.tgid == 55 && s.pid == 1));
+        let report = crate::report::render_report(&d);
+        assert!(report.contains("CPU by process"));
+        assert!(report.contains("2 switch-ins measured"));
+        assert!(!report.contains("tgid 77"));
+        let trace: serde_json::Value =
+            serde_json::from_str(&crate::perfetto::to_chrome_json(&d).unwrap()).unwrap();
+        let sched: Vec<_> = trace["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["cat"] == "sched")
+            .collect();
+        assert!(sched.iter().any(|e| e["name"] == "runnable"));
+        assert!(sched.iter().all(|e| e["pid"] == 55 && e["tid"] == 1));
+    }
+
+    #[test]
+    fn reused_thread_id_cannot_bridge_unrelated_processes() {
+        let mut d = dump();
+        d.schema_version = PROCESS_SCHEMA_VERSION;
+        d.filter_tgids = vec![11, 22];
+        for (event, (prev, next)) in d.events.iter_mut().zip([(77, 11), (11, 77), (77, 22)]) {
+            event.prev_tgid = prev;
+            event.next_tgid = next;
+        }
+        d.validate().unwrap();
+        assert!(d.gaps().is_empty());
+        assert!(crate::oncpu::gaps(&d.slices()).is_empty());
+        let groups: Vec<_> = d.slices().iter().map(|s| s.tgid).collect();
+        assert_eq!(groups, [11, 22]);
+    }
+
+    #[test]
+    fn process_dumps_reject_missing_scope_or_mismatched_ownership() {
+        let mut d = dump();
+        d.filter_tgids = vec![11];
+        assert!(d.validate().is_err());
+        d.schema_version = PROCESS_SCHEMA_VERSION;
+        assert!(d.validate().is_err());
+        for e in &mut d.events {
+            e.prev_tgid = 22;
+            e.next_tgid = 22;
+        }
+        assert!(d.validate().is_err());
+        d.filter_tgids = vec![22];
+        d.validate().unwrap();
+        d.events[0].next_tgid = 33;
+        d.validate().unwrap();
+        d.events[0].runq_ns = 100;
+        assert!(d.validate().is_err());
+        d.events[0].runq_ns = 0;
+        d.filter_pids = vec![1];
+        assert!(d.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_dumps_cannot_claim_lifecycle_group_ownership() {
+        let mut d = dump();
+        d.lifecycle.push(LifecycleEvent {
+            tgid: 22,
+            ts_ns: 0,
+            kind: crate::LifecycleKind::Exec,
+            pid: 22,
+            peer_pid: 22,
+            value: 0,
+            comm: "worker".into(),
+            name: "worker".into(),
+        });
+        assert!(d.validate().is_err());
+        d.lifecycle[0].tgid = 0;
+        d.validate().unwrap();
+    }
+
+    #[test]
     fn filtered_dumps_exclude_even_a_repeated_neighbour() {
         let mut d = dump();
         d.filter_pids = vec![1];
@@ -431,6 +580,7 @@ mod tests {
     fn a_recycled_pid_does_not_inherit_a_wait_from_before_its_fork() {
         let mut d = dump();
         d.lifecycle.push(LifecycleEvent {
+            tgid: 0,
             ts_ns: 15_000_000_000,
             kind: crate::LifecycleKind::Fork,
             pid: 2,
@@ -550,6 +700,7 @@ mod tests {
         let mut d = dump();
         d.lifecycle = vec![
             LifecycleEvent {
+                tgid: 0,
                 ts_ns: 5_000_000_000,
                 kind: LifecycleKind::Exec,
                 pid: 42,
@@ -559,6 +710,7 @@ mod tests {
                 name: "/usr/bin/psql".into(),
             },
             LifecycleEvent {
+                tgid: 0,
                 ts_ns: 6_000_000_000,
                 kind: LifecycleKind::Exit,
                 pid: 42,

@@ -1,5 +1,5 @@
 """Guest entry point. Any failure prevents the VM success marker."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 import json
 import os
@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import subprocess
 import time
+import threading
 
 version, mode = Path("/test-args").read_text().splitlines()
 kernel = os.uname().release
@@ -38,10 +39,11 @@ def perf_counters(stack):
     return counters
 
 
-def smoke():
-    with subprocess.Popen(["blackboxd"]) as daemon:
+@contextmanager
+def recording(*args):
+    with subprocess.Popen(["blackboxd", *args]) as daemon:
         try:
-            for _ in range(100):
+            for _ in range(300):
                 assert daemon.poll() is None, "daemon exited"
                 if Path("/run/blackbox/blackboxd.sock").exists():
                     status = cli("status")
@@ -53,30 +55,7 @@ def smoke():
             print(status)
             assert "bpf collection    attached" in status
             assert "runq latency    measured" in status
-            # One known child must be seen on all three lifecycle hooks.
-            with ExitStack() as stack:
-                counters = perf_counters(stack)
-                with subprocess.Popen(["/bin/busybox", "sleep", "0.05"]) as child:
-                    assert child.wait(timeout=5) == 0
-                for name, fds in counters.items():
-                    count = sum(int.from_bytes(os.read(fd, 8), "little") for fd in fds)
-                    assert count > 0, f"perf could not observe sched_{name}"
-            time.sleep(0.3)
-            cli("dump", "-o", "/tmp/trace.json")
-            trace = json.loads(Path("/tmp/trace.json").read_bytes())
-            assert trace["runq_measured"]
-            pid = child.pid
-            kinds = {e["kind"] for e in trace["lifecycle"]
-                     if e["peer_pid" if e["kind"] == "fork" else "pid"] == pid}
-            assert kinds == {"fork", "exec", "exit"}, kinds
-            switches = [e for e in trace["events"] if e["next_pid"] == pid]
-            assert any(e.get("runq_ns", 0) > 0 for e in switches), switches
-            assert any(e["prev_pid"] == pid for e in trace["events"])
-            assert "run-queue latency" in cli("report", "/tmp/trace.json")
-            assert json.loads(cli("report", "/tmp/trace.json", "--perfetto"))["traceEvents"]
-            print("Switches:", len(trace["events"]), "child:", pid, "lifecycle:", sorted(kinds))
-            if mode == "compare":
-                subprocess.run(["python3", "-u", "/compare.py"], check=True, timeout=45)
+            yield status
             cli("stop")
             assert daemon.wait(timeout=5) == 0
         finally:
@@ -84,8 +63,90 @@ def smoke():
                 daemon.kill()
 
 
+def smoke():
+    with recording():
+        # One known child must be seen on all three lifecycle hooks.
+        with ExitStack() as stack:
+            counters = perf_counters(stack)
+            with subprocess.Popen(["/bin/busybox", "sleep", "0.05"]) as child:
+                assert child.wait(timeout=5) == 0
+            for name, fds in counters.items():
+                count = sum(int.from_bytes(os.read(fd, 8), "little") for fd in fds)
+                assert count > 0, f"perf could not observe sched_{name}"
+        time.sleep(0.3)
+        cli("dump", "-o", "/tmp/trace.json")
+        trace = json.loads(Path("/tmp/trace.json").read_bytes())
+        assert trace["runq_measured"]
+        pid = child.pid
+        kinds = {e["kind"] for e in trace["lifecycle"]
+                 if e["peer_pid" if e["kind"] == "fork" else "pid"] == pid}
+        assert kinds == {"fork", "exec", "exit"}, kinds
+        switches = [e for e in trace["events"] if e["next_pid"] == pid]
+        assert any(e.get("runq_ns", 0) > 0 for e in switches), switches
+        assert any(e["prev_pid"] == pid for e in trace["events"])
+        assert "run-queue latency" in cli("report", "/tmp/trace.json")
+        assert json.loads(cli("report", "/tmp/trace.json", "--perfetto"))["traceEvents"]
+        print("Switches:", len(trace["events"]), "child:", pid, "lifecycle:", sorted(kinds))
+        if mode == "compare":
+            subprocess.run(["python3", "-u", "/compare.py"], check=True, timeout=45)
+
+
+def process_scope():
+    # Both workers exit before the dump. The daemon must see new and
+    # existing threads without a procfs snapshot or a list of their TIDs.
+    tgid = os.getpid()
+    config = Path("/tmp/process.toml")
+    config.write_text(f"[bpf]\nfilter_tgids = [{tgid}]\n")
+    go = threading.Event()
+
+    def work():
+        go.wait()
+        for _ in range(6):
+            time.sleep(0.01)
+
+    workers = [threading.Thread(target=work, daemon=True) for _ in range(2)]
+    workers[0].start()
+    with recording("--config", config) as status:
+        assert f"all threads of process(es) [{tgid}]" in status
+        workers[1].start()
+        go.set()
+        # Another process running the same executable is outside the scope.
+        with subprocess.Popen(["python3", "-c", "import time; time.sleep(.05)"]) as child:
+            assert child.wait(timeout=5) == 0
+        for thread in workers:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        time.sleep(0.2)
+        path = "/tmp/process.json"
+        cli("dump", "-o", path)
+        dump = json.loads(Path(path).read_text())
+        assert dump["schema_version"] == 4 and dump["filter_tgids"] == [tgid]
+        for event in dump["events"]:
+            assert tgid in (event.get("prev_tgid"), event.get("next_tgid")), event
+            if event.get("next_tgid") != tgid:
+                assert not event.get("runq_ns")
+        for thread in workers:
+            tid = thread.native_id
+            assert any(e["next_pid"] == tid and e.get("next_tgid") == tgid and e.get("runq_ns")
+                       for e in dump["events"])
+            assert any(e["pid"] == tid and e["kind"] == "exit" for e in dump["lifecycle"])
+        assert all(e["pid"] != child.pid for e in dump["lifecycle"])
+        report = cli("report", path)
+        assert "CPU by process" in report and f"tgid {tgid}" in report
+        assert all(f"tid {t.native_id}" in report for t in workers)
+        assert all(e["tgid"] == tgid for e in dump["lifecycle"])
+        trace = json.loads(cli("report", path, "--perfetto"))
+        sched = [e for e in trace["traceEvents"] if e.get("cat") == "sched"]
+        assert all(e["pid"] == tgid for e in sched)
+        tids = {e["tid"] for e in sched}
+        assert tids == {tgid, *(t.native_id for t in workers)}, tids
+        print("Process scope passed for worker TIDs", sorted(tids))
+
+
 smoke()
-if mode == "bench":
+if mode == "smoke":
+    process_scope()
+elif mode == "bench":
     for pid in ("", "999999"):
         subprocess.run(["bash", "/bench.sh"], check=True,
                        env=dict(os.environ, FILTER_PIDS=pid, KEEP="/tmp/bench.json",

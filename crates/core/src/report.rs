@@ -38,10 +38,13 @@ pub fn render_report(dump: &Dump) -> String {
 pub fn render_report_with(dump: &Dump, opts: ReportOptions) -> String {
     let mut out = String::new();
     let slices = dump.slices();
-    let filtered = !dump.filter_pids.is_empty();
+    let filtered = !dump.filter_pids.is_empty() || !dump.filter_tgids.is_empty();
 
     header(&mut out, dump);
     integrity(&mut out, dump, &slices);
+    if !dump.filter_tgids.is_empty() {
+        process_totals(&mut out, &slices);
+    }
     top_consumers(&mut out, &slices, opts, filtered);
     runq_latency(&mut out, dump, opts);
     gap_tables(&mut out, dump, opts);
@@ -58,6 +61,13 @@ fn header(out: &mut String, dump: &Dump) {
     kv(out, "generated", &format_wall(dump.generated_unix_ns));
     kv(out, "trigger", &dump.trigger.reason);
     kv(out, "detail", &dump.trigger.detail);
+    if !dump.filter_tgids.is_empty() {
+        kv(
+            out,
+            "scope",
+            &format!("all threads of process(es) {:?}", dump.filter_tgids),
+        );
+    }
     if !dump.filter_pids.is_empty() {
         kv(
             out,
@@ -173,6 +183,31 @@ fn integrity(out: &mut String, dump: &Dump, slices: &[OnCpuSlice]) {
     out.push('\n');
 }
 
+// Keep the same thread label in every table. A recycled TID in another
+// selected process must never contribute to the first process's totals.
+fn task_label(tgid: u32, tid: u32) -> String {
+    if tgid == 0 {
+        format!("pid {tid:<8}")
+    } else {
+        format!("tgid {tgid:<8} tid {tid:<8}")
+    }
+}
+
+fn process_totals(out: &mut String, slices: &[OnCpuSlice]) {
+    rule(out, "CPU by process");
+    let mut totals = std::collections::BTreeMap::<u32, u64>::new();
+    for slice in slices {
+        *totals.entry(slice.tgid).or_default() += slice.duration_ns();
+    }
+    if totals.is_empty() {
+        out.push_str("  no on-cpu activity recorded\n");
+    }
+    for (tgid, ns) in totals {
+        out.push_str(&format!("  {:>10}  tgid {tgid}\n", fmt_dur(ns)));
+    }
+    out.push('\n');
+}
+
 fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, filtered: bool) {
     rule(out, "top cpu consumers");
     // A filtered recording only observes time for the selected tasks.
@@ -191,12 +226,12 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, f
         }
     };
 
-    let mut totals: HashMap<u32, (String, u64)> = HashMap::new();
+    let mut totals: HashMap<(u32, u32), (&str, u64)> = HashMap::new();
     for s in slices.iter().filter(|s| !s.is_idle()) {
-        let e = totals.entry(s.pid).or_insert_with(|| (s.comm.clone(), 0));
+        let e = totals.entry((s.tgid, s.pid)).or_insert((&s.comm, 0));
         e.1 += s.duration_ns();
     }
-    let mut rows: Vec<(u32, String, u64)> = totals
+    let mut rows: Vec<_> = totals
         .into_iter()
         .map(|(pid, (comm, ns))| (pid, comm, ns))
         .collect();
@@ -216,10 +251,11 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, f
             pct_of(idle_ns)
         ));
     }
-    for (pid, comm, ns) in rows.iter().take(opts.top) {
+    for ((tgid, tid), comm, ns) in rows.iter().take(opts.top) {
+        let task = task_label(*tgid, *tid);
         let comm = printable(comm);
         out.push_str(&format!(
-            "  {:6.2}%  {:>10}  pid {pid:<8} {comm}\n",
+            "  {:6.2}%  {:>10}  {task} {comm}\n",
             pct_of(*ns),
             fmt_dur(*ns)
         ));
@@ -248,16 +284,19 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
 
     let mut waits: Vec<u64> = Vec::new();
     // pid -> (comm, total, count, max)
-    let mut per_task: HashMap<u32, (String, u64, u64, u64)> = HashMap::new();
+    let mut per_task = HashMap::new();
     for e in &dump.events {
-        if e.runq_ns == crate::event::RUNQ_UNKNOWN || !dump.tracks(e.next_pid) {
+        if e.runq_ns == crate::event::RUNQ_UNKNOWN || !dump.tracks(e.next_pid, e.next_tgid) {
             continue;
         }
         let w = u64::from(e.runq_ns);
         waits.push(w);
-        let t = per_task
-            .entry(e.next_pid)
-            .or_insert_with(|| (e.next_comm.clone(), 0, 0, 0));
+        let t = per_task.entry((e.next_tgid, e.next_pid)).or_insert((
+            e.next_comm.as_str(),
+            0u64,
+            0u64,
+            0u64,
+        ));
         t.1 += w;
         t.2 += 1;
         t.3 = t.3.max(w);
@@ -313,12 +352,13 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
     out.push('\n');
 
     out.push_str("  most time waiting for a cpu\n\n");
-    let mut rows: Vec<(u32, (String, u64, u64, u64))> = per_task.into_iter().collect();
+    let mut rows: Vec<_> = per_task.into_iter().collect();
     rows.sort_by_key(|(pid, t)| (Reverse(t.1), *pid));
-    for (pid, (comm, total, count, worst)) in rows.iter().take(opts.top) {
+    for ((tgid, tid), (comm, total, count, worst)) in rows.iter().take(opts.top) {
+        let task = task_label(*tgid, *tid);
         let comm = printable(comm);
         out.push_str(&format!(
-            "  {:>10}  pid {pid:<8} {comm}  ({count} waits, worst {})\n",
+            "  {:>10}  {task} {comm}  ({count} waits, worst {})\n",
             fmt_dur(*total),
             fmt_wait(*worst)
         ));
@@ -353,16 +393,18 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
         total_ns: u64,
         uninterruptible_ns: u64,
     }
-    let mut totals: HashMap<u32, Blocked> = HashMap::new();
+    let mut totals: HashMap<(u32, u32), Blocked> = HashMap::new();
     let mut runnable = Vec::new();
     for (gap, state) in dump.gaps_with_state() {
         if gap.runnable {
             runnable.push(gap);
         } else {
-            let row = totals.entry(gap.pid).or_insert_with(|| Blocked {
-                comm: gap.comm,
-                ..Default::default()
-            });
+            let row = totals
+                .entry((gap.tgid, gap.pid))
+                .or_insert_with(|| Blocked {
+                    comm: gap.comm,
+                    ..Default::default()
+                });
             row.total_ns += gap.duration_ns();
             if state == Some(crate::event::TASK_UNINTERRUPTIBLE) {
                 row.uninterruptible_ns += gap.duration_ns();
@@ -390,9 +432,9 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
     }
     for g in runnable {
         out.push_str(&format!(
-            "  {:>10}  pid {:<8} {}\n",
+            "  {:>10}  {} {}\n",
             fmt_dur(g.duration_ns()),
-            g.pid,
+            task_label(g.tgid, g.pid),
             printable(g.comm)
         ));
     }
@@ -406,12 +448,10 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
         out.push_str("  none recorded\n\n");
         return;
     }
-    for (pid, row) in rows.iter().take(opts.top) {
+    for ((tgid, tid), row) in rows.iter().take(opts.top) {
+        let task = task_label(*tgid, *tid);
         let comm = printable(row.comm);
-        out.push_str(&format!(
-            "  {:>10}  pid {pid:<8} {comm}",
-            fmt_dur(row.total_ns)
-        ));
+        out.push_str(&format!("  {:>10}  {task} {comm}", fmt_dur(row.total_ns)));
         if row.uninterruptible_ns > 0 {
             out.push_str(&format!(
                 "  ({} in uninterruptible sleep, D state)",
@@ -595,6 +635,8 @@ mod tests {
             next_pid: next,
             next_comm: format!("task{next}"),
             runq_ns: 0,
+            prev_tgid: 0,
+            next_tgid: 0,
         }
     }
 
@@ -652,6 +694,7 @@ mod tests {
         ]
         .into_iter()
         .map(|kind| LifecycleEvent {
+            tgid: 0,
             ts_ns: NS,
             kind,
             pid: 1,
@@ -943,6 +986,7 @@ mod tests {
         let mut d = sample();
         d.lifecycle = vec![
             LifecycleEvent {
+                tgid: 0,
                 ts_ns: NS,
                 kind: LifecycleKind::Exec,
                 pid: 42,
@@ -952,6 +996,7 @@ mod tests {
                 name: "/usr/bin/psql".into(),
             },
             LifecycleEvent {
+                tgid: 0,
                 ts_ns: 2 * NS,
                 kind: LifecycleKind::Exit,
                 pid: 42,

@@ -59,6 +59,9 @@ pub struct BpfConfig {
     /// ring buffer, decode and history only see the listed pids. Limited to
     /// [`MAX_FILTER_PIDS`] entries; more are rejected at startup.
     pub filter_pids: Vec<u32>,
+    /// Process IDs. Includes every thread, even ones created after attachment.
+    /// Select either individual threads or whole processes.
+    pub filter_tgids: Vec<u32>,
 }
 
 /// How many pids `[bpf].filter_pids` may list. Mirrors `FILTER_MAX` in the BPF
@@ -145,7 +148,7 @@ impl BpfConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoryConfig {
-    /// Hard cap on retained events. 16 MB at 64 bytes each.
+    /// Hard cap on retained events. 18 MB at 72 bytes per switch.
     pub max_events: usize,
     /// Hard cap on the retained window's width.
     pub max_seconds: u64,
@@ -481,6 +484,16 @@ impl Config {
                 )));
             }
         }
+        if !self.bpf.filter_tgids.is_empty() && !self.bpf.filter_pids.is_empty() {
+            return Err(ConfigError::Invalid(
+                "choose either bpf.filter_pids or bpf.filter_tgids".into(),
+            ));
+        }
+        if self.bpf.filter_tgids.len() > MAX_FILTER_PIDS || self.bpf.filter_tgids.contains(&0) {
+            return Err(ConfigError::Invalid(format!(
+                "bpf.filter_tgids accepts up to {MAX_FILTER_PIDS} nonzero process IDs"
+            )));
+        }
         if self.bpf.filter_pids.len() > MAX_FILTER_PIDS {
             return Err(ConfigError::Invalid(format!(
                 "bpf.filter_pids lists {} pids; the filter is limited to {MAX_FILTER_PIDS}",
@@ -770,6 +783,23 @@ mod tests {
     fn unknown_bpf_key_is_rejected() {
         let err = Config::from_toml("[bpf]\nobject_pathz = \"/x\"\n").unwrap_err();
         assert!(err.to_string().contains("object_pathz"));
+    }
+
+    #[test]
+    fn process_filter_is_explicit_and_exclusive() {
+        let c = Config::from_toml("[bpf]\nfilter_tgids = [19, 28]").unwrap();
+        assert!(c.validate().is_ok());
+        assert_eq!(
+            Config::from_toml(&c.to_toml()).unwrap().bpf.filter_tgids,
+            [19, 28]
+        );
+        for entries in ["filter_tgids=[0]", "filter_pids=[19]\nfilter_tgids=[28]"] {
+            let cfg = Config::from_toml(&format!("[bpf]\n{entries}")).unwrap();
+            assert!(cfg.validate().is_err());
+        }
+        let mut cfg = Config::default();
+        cfg.bpf.filter_tgids = vec![1; MAX_FILTER_PIDS + 1];
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

@@ -24,6 +24,8 @@
 #![no_std]
 #![no_main]
 
+mod process;
+
 use aya_ebpf::helpers::gen::bpf_ktime_get_ns;
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_probe_read_kernel_str_bytes,
@@ -88,7 +90,7 @@ pub struct Lifecycle {
     pub kind: u32,
     pub pid: u32,
     pub peer_pid: u32,
-    pub _pad: u32,
+    pub tgid: u32,
     pub comm: [u8; 16],
     pub name: [u8; 16],
 }
@@ -96,8 +98,8 @@ pub struct Lifecycle {
 const _: () = assert!(core::mem::size_of::<Lifecycle>() == 64);
 
 /// Kernel-side drop counters: slot 0 counts `sched_switch` records and slot 1
-/// lifecycle records that could not be queued because the ring buffer was
-/// full. Per-CPU so the increment needs no atomics on the hot path; the
+/// lifecycle records lost to ring overflow. Slot 0 also counts failed task
+/// reads in process mode. Per-CPU increments need no atomics on the hot path. The
 /// daemon sums the CPUs. Without this, a ring buffer that overflowed during
 /// the very stall being traced would leave no trace of having done so.
 const DROP_SLOT_SCHED: u32 = 0;
@@ -138,6 +140,21 @@ static FILTER: Array<u32> = Array::with_max_entries((FILTER_MAX + 1) as u32, 0);
 /// breaks early once `count` is exhausted.
 fn passes_filter(pid: u32, peer: u32) -> bool {
     listed(filter_count(), pid, peer)
+}
+
+// Lifecycle hooks run in the parent, execing or exiting task's context.
+// The daemon sets this mode before any tracepoint is attached.
+#[map]
+static GROUP_MODE: Array<u32> = Array::with_max_entries(1, 0);
+
+#[inline(always)]
+fn lifecycle_group(pid: u32, peer: u32) -> Option<u32> {
+    if GROUP_MODE.get(0).copied().unwrap_or(0) != 0 {
+        let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+        passes_filter(tgid, tgid).then_some(tgid)
+    } else {
+        passes_filter(pid, peer).then_some(0)
+    }
 }
 
 /// Number of pids in the filter; 0 means "no filter, trace everything".
@@ -439,16 +456,16 @@ fn on_process_fork(ctx: TracePointContext) {
         Ok(v) => v,
         Err(_) => return,
     };
-    if !passes_filter(parent_pid, child_pid) {
+    let Some(tgid) = lifecycle_group(parent_pid, child_pid) else {
         return;
-    }
+    };
     emit_lifecycle(&Lifecycle {
         ts_ns: unsafe { bpf_ktime_get_ns() },
         value: 0,
         kind: KIND_FORK,
         pid: parent_pid,
         peer_pid: child_pid,
-        _pad: 0,
+        tgid,
         comm,
         name: comm,
     });
@@ -478,16 +495,16 @@ fn on_process_exec(ctx: TracePointContext) {
         Ok(c) => c,
         Err(_) => [0u8; 16],
     };
-    if !passes_filter(pid, old_pid) {
+    let Some(tgid) = lifecycle_group(pid, old_pid) else {
         return;
-    }
+    };
     emit_lifecycle(&Lifecycle {
         ts_ns: unsafe { bpf_ktime_get_ns() },
         value: 0,
         kind: KIND_EXEC,
         pid,
         peer_pid: old_pid,
-        _pad: 0,
+        tgid,
         comm,
         name: read_data_loc_name(&ctx, filename_loc),
     });
@@ -516,16 +533,16 @@ fn on_process_exit(ctx: TracePointContext) {
     // An exiting task will never be switched in again; drop any pending
     // enqueue so a recycled pid cannot inherit it.
     let _ = RUNQ.remove(&pid);
-    if !passes_filter(pid, 0) {
+    let Some(tgid) = lifecycle_group(pid, 0) else {
         return;
-    }
+    };
     emit_lifecycle(&Lifecycle {
         ts_ns: unsafe { bpf_ktime_get_ns() },
         value: prio as i64,
         kind: KIND_EXIT,
         pid,
         peer_pid: 0,
-        _pad: 0,
+        tgid,
         comm,
         name: [0u8; 16],
     });

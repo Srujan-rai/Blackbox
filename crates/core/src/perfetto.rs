@@ -89,6 +89,7 @@ fn trace(dump: &Dump, opts: ExportOptions) -> Trace<'_> {
                 "window": dump.window,
                 "overhead": dump.overhead,
                 "filterPids": dump.filter_pids,
+                "filterTgids": dump.filter_tgids,
                 "slicesEmitted": slices.len() - dropped,
                 "slicesDroppedForSize": dropped,
             },
@@ -130,6 +131,14 @@ enum SchedArgs<'a> {
     },
 }
 
+fn process_id(tgid: u32, tid: u32) -> u32 {
+    if tgid == 0 {
+        tid
+    } else {
+        tgid
+    }
+}
+
 impl Serialize for TraceEvents<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let dump = self.dump;
@@ -141,19 +150,34 @@ impl Serialize for TraceEvents<'_> {
         // switch-in has a wait but no time left to run in this window.
         let mut names = BTreeMap::new();
         for s in kept {
-            names.entry(s.pid).or_insert(s.comm.as_str());
+            names.entry((s.tgid, s.pid)).or_insert(s.comm.as_str());
         }
         if self.max_slices > 0 {
-            if let Some(last) = dump.events.last().filter(|e| dump.tracks(e.next_pid)) {
-                names.entry(last.next_pid).or_insert(&last.next_comm);
+            if let Some(last) = dump
+                .events
+                .last()
+                .filter(|e| dump.tracks(e.next_pid, e.next_tgid))
+            {
+                names
+                    .entry((last.next_tgid, last.next_pid))
+                    .or_insert(&last.next_comm);
             }
         }
         for ev in &dump.lifecycle {
             if ev.kind == crate::lifecycle::LifecycleKind::Exec && !ev.comm.is_empty() {
-                names.entry(ev.pid).or_insert(&ev.comm);
+                names.entry((ev.tgid, ev.pid)).or_insert(&ev.comm);
             }
         }
-        for (pid, comm) in names {
+        for ((tgid, pid), comm) in names {
+            if tgid != 0 {
+                events.serialize_element(&json!({
+                    "name": "thread_name", "ph": "M", "pid": tgid, "tid": pid,
+                    "args": { "name": comm },
+                }))?;
+                if tgid != pid {
+                    continue;
+                }
+            }
             events.serialize_element(&json!({
                 "name": "process_name", "ph": "M", "pid": pid, "tid": pid,
                 "args": { "name": comm },
@@ -167,7 +191,7 @@ impl Serialize for TraceEvents<'_> {
                 ph: "X",
                 ts: ns_to_us(s.start_ns.saturating_sub(base_ns)),
                 dur: ns_to_us(s.duration_ns()),
-                pid: s.pid,
+                pid: process_id(s.tgid, s.pid),
                 tid: s.pid,
                 args: SchedArgs::OnCpu {
                     cpu: s.cpu,
@@ -200,7 +224,7 @@ impl Serialize for TraceEvents<'_> {
                     ph: "X",
                     ts: ns_to_us(start - base_ns),
                     dur,
-                    pid: g.pid,
+                    pid: process_id(g.tgid, g.pid),
                     tid: g.pid,
                     args: SchedArgs::Runnable {
                         waiting_for_cpu_us: dur,
@@ -235,7 +259,7 @@ impl Serialize for TraceEvents<'_> {
                 "ph": "I",
                 "s": "t",
                 "ts": ns_to_us(ev.ts_ns.saturating_sub(base_ns)),
-                "pid": ev.pid,
+                "pid": process_id(ev.tgid,ev.pid),
                 "tid": ev.pid,
                 "args": args,
             }))?;
@@ -279,6 +303,8 @@ mod tests {
             next_pid: next,
             next_comm: format!("task{next}"),
             runq_ns: 0,
+            prev_tgid: 0,
+            next_tgid: 0,
         }
     }
 
@@ -504,6 +530,7 @@ mod tests {
         use crate::lifecycle::{LifecycleEvent, LifecycleKind};
         let mut d = sample();
         d.lifecycle = vec![LifecycleEvent {
+            tgid: 0,
             ts_ns: NS,
             kind: LifecycleKind::Exit,
             pid: 9,

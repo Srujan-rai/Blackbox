@@ -78,9 +78,14 @@ pub struct SchedSwitch {
     /// schema 3, so the record is still 64 bytes; an older object leaves it
     /// undefined, and the daemon zeroes it for such objects.
     pub runq_ns: u32,
+    /// Kernel thread groups, available only with process tracing. The
+    /// original 64-byte wire record ends before these two fields.
+    pub prev_tgid: u32,
+    pub next_tgid: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<SchedSwitch>() == 64);
+const BASIC_SIZE: usize = offset_of!(SchedSwitch, prev_tgid);
+const _: () = assert!(BASIC_SIZE == 64 && std::mem::size_of::<SchedSwitch>() == 72);
 
 impl SchedSwitch {
     /// Build an event from raw parts. Used by tests and by the replay path.
@@ -102,7 +107,26 @@ impl SchedSwitch {
             prev_comm: comm_bytes(prev_comm),
             next_comm: comm_bytes(next_comm),
             runq_ns: RUNQ_UNKNOWN,
+            prev_tgid: 0,
+            next_tgid: 0,
         }
+    }
+
+    pub fn with_tgids(mut self, prev: u32, next: u32) -> Self {
+        self.prev_tgid = prev;
+        self.next_tgid = next;
+        self
+    }
+
+    /// Decode only the extended wire layout when the process hooks are active.
+    pub fn from_process_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != std::mem::size_of::<Self>() {
+            return None;
+        }
+        Some(Self::from_bytes(&bytes[..BASIC_SIZE])?.with_tgids(
+            u32::from_ne_bytes(field(bytes, offset_of!(Self, prev_tgid))?),
+            u32::from_ne_bytes(field(bytes, offset_of!(Self, next_tgid))?),
+        ))
     }
 
     /// The same event with a measured run-queue wait for the incoming task.
@@ -126,7 +150,7 @@ impl SchedSwitch {
     /// Decode one raw ring buffer record.
     ///
     /// The BPF program writes this struct into the ring buffer verbatim, so a
-    /// record is exactly `size_of::<SchedSwitch>()` bytes of native-endian
+    /// basic record is exactly 64 bytes of native-endian
     /// fields — both halves run on the same machine, so native endianness is
     /// correct by construction. A wrong-length record is rejected outright
     /// rather than padded or truncated: a short record would silently misparse
@@ -136,7 +160,7 @@ impl SchedSwitch {
     /// this tracks any layout change) and every copy is bounds-checked, so an
     /// unaligned or oddly-placed buffer works just as well.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != std::mem::size_of::<Self>() {
+        if bytes.len() != BASIC_SIZE {
             return None;
         }
         Some(Self {
@@ -148,6 +172,8 @@ impl SchedSwitch {
             prev_comm: field(bytes, offset_of!(Self, prev_comm))?,
             next_comm: field(bytes, offset_of!(Self, next_comm))?,
             runq_ns: u32::from_ne_bytes(field(bytes, offset_of!(Self, runq_ns))?),
+            prev_tgid: 0,
+            next_tgid: 0,
         })
     }
 
@@ -225,7 +251,8 @@ mod tests {
     fn wire_size_is_stable() {
         // Changing this changes the on-disk schema and the ring buffer layout,
         // so it is an error to change it without bumping SCHEMA_VERSION.
-        assert_eq!(std::mem::size_of::<SchedSwitch>(), 64);
+        assert_eq!(BASIC_SIZE, 64);
+        assert_eq!(std::mem::size_of::<SchedSwitch>(), 72);
     }
 
     #[test]
@@ -299,6 +326,21 @@ mod tests {
         assert_eq!(offset_of!(SchedSwitch, prev_comm), 28);
         assert_eq!(offset_of!(SchedSwitch, next_comm), 44);
         assert_eq!(offset_of!(SchedSwitch, runq_ns), 60);
+    }
+
+    #[test]
+    fn process_records_require_both_group_ids_on_the_wire() {
+        let event = SchedSwitch::new(1, 2, 3, 4, 1, b"worker", b"next").with_runq(123);
+        let mut bytes = wire_bytes(&event).to_vec();
+        assert!(SchedSwitch::from_process_bytes(&bytes).is_none());
+        bytes.extend(51u32.to_ne_bytes());
+        assert!(SchedSwitch::from_process_bytes(&bytes).is_none());
+        bytes.extend(65u32.to_ne_bytes());
+        assert_eq!(
+            SchedSwitch::from_process_bytes(&bytes),
+            Some(event.with_tgids(51, 65))
+        );
+        assert!(SchedSwitch::from_bytes(&bytes).is_none());
     }
 
     #[test]

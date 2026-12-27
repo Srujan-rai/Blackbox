@@ -57,7 +57,7 @@ your switches cover. At a steady rate, the window is approximately
 `min(max_seconds, max_events / switches_per_second)`. At roughly 500k
 events/second on an 8-CPU host, the default 250 000 events is only about half a
 second. If you need a longer window on a busy machine, raise `max_events`
-(each event is a 64-byte record plus queue overhead — 1M events is on the order
+(each switch is a 72-byte record plus queue overhead — 1M events is on the order
 of tens of MB). `overhead.events_evicted` in a dump tells you how much was
 thrown away to honour the cap.
 
@@ -103,7 +103,9 @@ load with run-queue latency reported as not measured. With
 `[bpf].filter_pids` set, the daemon only records lifecycle events whose subject
 is in the list (a fork matches on parent *or* child), and `blackbox status`
 prints `scope N pid(s)` so a filtered daemon cannot be mistaken for a
-machine-wide one.
+machine-wide one. With [process filtering](configuration.md#process-filter),
+status lists the selected process IDs and the report includes a CPU total
+for each process that ran.
 
 Open the Perfetto file by dragging it onto <https://ui.perfetto.dev/>.
 Lifecycle events appear there as instant markers on each process's track.

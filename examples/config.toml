@@ -59,6 +59,11 @@ timestamped_names = true
 # daemon's CPU on a busy host (see docs/overhead.md).
 # filter_pids = []
 
+# Alternatively, follow all current and future threads of up to 32 processes.
+# Use host process IDs (TGIDs). Leave filter_pids empty in this mode.
+# Separate child processes have their own TGIDs.
+# filter_tgids = [1234]
+
 [ipc]
 # Whether `blackbox dump` and `blackbox stop` require the daemon's owner or
 # root. Access is checked per request via SO_PEERCRED on the control socket

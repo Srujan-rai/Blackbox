@@ -18,7 +18,7 @@ use crate::event::SchedSwitch;
 /// The count cap is the one that usually binds. A busy multi-core machine
 /// emits hundreds of thousands to millions of `sched_switch` events per
 /// second (an 8-core desktop under load is ~1M/s), so 250k events is a few
-/// hundred milliseconds, not 30 seconds. 16 MB of memory buys that window;
+/// hundred milliseconds, not 30 seconds. 18 MB of switch records buys that window;
 /// raise `max_events` for a wider one, and watch `evicted` to see the cap.
 pub const DEFAULT_MAX_EVENTS: usize = 250_000;
 pub const DEFAULT_MAX_SECONDS: u64 = 30;

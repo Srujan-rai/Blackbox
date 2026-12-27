@@ -58,6 +58,12 @@ events. Independent perf counters must see all six hooks while Blackbox
 runs. The guest renders the dump in both formats before stopping the
 daemon. A guest crash, timeout or absent success marker fails the job.
 
+The guest then restarts the daemon with `filter_tgids` selecting the test
+process. One worker starts before attachment and one after. Both exit
+before the dump. The test checks their wait times, exit events, CPU report
+and Perfetto grouping. A second process running the same executable must
+stay outside the recorded group.
+
 ## Independent measurements
 
 Timing checks run separately on KVM. Use a native `perf` binary with

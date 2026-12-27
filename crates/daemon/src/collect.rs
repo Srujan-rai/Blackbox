@@ -19,7 +19,7 @@ use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags};
 use std::os::fd::AsFd;
 
-use crate::bpf::{describe_failure, load_and_attach, Loaded};
+use crate::bpf::{describe_failure, load_scoped, Loaded};
 use crate::runtime::{persist, Runtime};
 
 /// What the IPC thread and both workers share.
@@ -97,8 +97,8 @@ const IDLE_POLL_MS: u16 = 250;
 /// the whole history window every half second.
 ///
 /// 10 ms caps it at about 100 wakeups/s. The 8 MiB `EVENTS` buffer holds
-/// about 116k records (64 bytes plus an 8-byte header), so it would take over
-/// 11M switches/s to fill it in that time.
+/// about 116k basic or 104k process records including 8-byte headers.
+/// It takes over 10M switches/s to fill it in that time.
 const COALESCE: Duration = Duration::from_millis(10);
 
 /// Events decoded before the runtime lock is taken to push them. Bounds how
@@ -115,14 +115,16 @@ const MAX_BATCH: usize = 4096;
 pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     // The pid filter is fixed for the lifetime of the daemon; take it from the
     // config once so the load sees a stable picture.
-    let filter_pids = lock_runtime(&runtime).config().bpf.filter_pids.clone();
+    let cfg = lock_runtime(&runtime).config().bpf.clone();
+    let filter_pids = &cfg.filter_pids;
+    let process = !cfg.filter_tgids.is_empty();
     let Loaded {
         ebpf: _ebpf,
         events: mut ringbuf,
         mut lifecycle,
         drops,
         runq,
-    } = match load_and_attach(&object, &filter_pids) {
+    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids) {
         Ok(loaded) => loaded,
         Err(err) => {
             let reason = describe_failure(&err, &object);
@@ -157,7 +159,13 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         );
     }
     let mut last_drop_read = Instant::now();
-    if filter_pids.is_empty() {
+    if process {
+        eprintln!(
+            "blackboxd: collecting all threads of processes {:?} via {}",
+            cfg.filter_tgids,
+            object.display()
+        );
+    } else if filter_pids.is_empty() {
         eprintln!(
             "blackboxd: collecting sched_switch events via {}",
             object.display()
@@ -236,7 +244,12 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         for _ in 0..MAX_BATCH {
             let Some(item) = ringbuf.next() else { break };
             switches_read += 1;
-            match SchedSwitch::from_bytes(&item) {
+            let switch = if process {
+                SchedSwitch::from_process_bytes(&item)
+            } else {
+                SchedSwitch::from_bytes(&item)
+            };
+            match switch {
                 // Without run-queue tracking those 4 bytes are undefined
                 // padding from an older object, not a measurement.
                 Some(event) if !runq => batch.push(event.with_runq(RUNQ_UNKNOWN)),
@@ -263,7 +276,13 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             let Some(item) = lifecycle.next() else { break };
             lifecycle_read += 1;
             match LifecycleRecord::from_bytes(&item).and_then(|r| LifecycleEvent::from_record(&r)) {
-                Some(event) => lifecycle_batch.push(event),
+                Some(mut event) => {
+                    // Older objects used these bytes as padding.
+                    if !process {
+                        event.tgid = 0;
+                    }
+                    lifecycle_batch.push(event);
+                }
                 None => {
                     malformed_lifecycle += 1;
                     if malformed_lifecycle == 1 {

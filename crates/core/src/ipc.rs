@@ -57,6 +57,9 @@ pub struct StatusInfo {
     /// older daemon that does not have the field.
     #[serde(default)]
     pub filter_pids: Vec<u32>,
+    /// Whole processes selected by thread group ID.
+    #[serde(default, skip_serializing_if = "<[u32]>::is_empty")]
+    pub filter_tgids: Box<[u32]>,
     /// Whether run-queue latency (wakeup to switch-in) is being measured.
     /// False with an older BPF object. `#[serde(default)]` for older daemons.
     #[serde(default)]
@@ -114,6 +117,7 @@ mod tests {
             bpf_attached: true,
             bpf_error: None,
             filter_pids: vec![42, 43],
+            filter_tgids: Box::default(),
             runq_measured: false,
         });
         let text = serde_json::to_string(&resp).unwrap();

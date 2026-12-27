@@ -235,7 +235,12 @@ fn print_status(info: StatusInfo) {
         } else {
             println!("  runq latency    not measured (older BPF object or no wakeup tracepoints)");
         }
-        if info.filter_pids.is_empty() {
+        if !info.filter_tgids.is_empty() {
+            println!(
+                "  scope           all threads of process(es) {:?}",
+                info.filter_tgids
+            );
+        } else if info.filter_pids.is_empty() {
             println!("  scope           machine-wide (no pid filter)");
         } else {
             println!(

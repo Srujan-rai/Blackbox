@@ -18,7 +18,7 @@
 //!   kind       u32   16   (0 fork, 1 exec, 2 exit)
 //!   pid        u32   20
 //!   peer_pid   u32   24   (fork: child; exec: pid before exec; exit: 0)
-//!   _pad       u32   28
+//!   tgid       u32   28
 //!   comm       [u8;16]  32
 //!   name       [u8;16]  48   (fork: child comm; exec: path; exit: empty)
 //! ```
@@ -48,7 +48,7 @@ pub struct LifecycleRecord {
     pub kind: u32,
     pub pid: u32,
     pub peer_pid: u32,
-    pub _pad: u32,
+    pub tgid: u32,
     pub comm: [u8; COMM_LEN],
     pub name: [u8; NAME_LEN],
 }
@@ -69,7 +69,7 @@ impl LifecycleRecord {
             kind: u32::from_ne_bytes(field(bytes, offset_of!(Self, kind))?),
             pid: u32::from_ne_bytes(field(bytes, offset_of!(Self, pid))?),
             peer_pid: u32::from_ne_bytes(field(bytes, offset_of!(Self, peer_pid))?),
-            _pad: u32::from_ne_bytes(field(bytes, offset_of!(Self, _pad))?),
+            tgid: u32::from_ne_bytes(field(bytes, offset_of!(Self, tgid))?),
             comm: field(bytes, offset_of!(Self, comm))?,
             name: field(bytes, offset_of!(Self, name))?,
         })
@@ -121,6 +121,9 @@ impl LifecycleKind {
 pub struct LifecycleEvent {
     pub ts_ns: u64,
     pub kind: LifecycleKind,
+    /// Thread group of the subject when filtering whole processes.
+    #[serde(default, skip_serializing_if = "crate::dump::is_zero")]
+    pub tgid: u32,
     /// Subject pid: the parent for `fork`, the process itself for `exec`/`exit`.
     pub pid: u32,
     /// `fork`: the child pid. `exec`: the pid before the exec. `exit`: 0.
@@ -138,6 +141,7 @@ impl LifecycleEvent {
         Some(Self {
             ts_ns: record.ts_ns,
             kind: record.kind()?,
+            tgid: record.tgid,
             pid: record.pid,
             peer_pid: record.peer_pid,
             value: record.value,
@@ -272,6 +276,7 @@ mod tests {
 
     fn exec(ts: u64, pid: u32, path: &str) -> LifecycleEvent {
         LifecycleEvent {
+            tgid: 0,
             ts_ns: ts,
             kind: LifecycleKind::Exec,
             pid,
@@ -292,7 +297,7 @@ mod tests {
         out[16..20].copy_from_slice(&r.kind.to_ne_bytes());
         out[20..24].copy_from_slice(&r.pid.to_ne_bytes());
         out[24..28].copy_from_slice(&r.peer_pid.to_ne_bytes());
-        out[28..32].copy_from_slice(&r._pad.to_ne_bytes());
+        out[28..32].copy_from_slice(&r.tgid.to_ne_bytes());
         out[32..48].copy_from_slice(&r.comm);
         out[48..64].copy_from_slice(&r.name);
         out
@@ -318,7 +323,7 @@ mod tests {
             kind: KIND_FORK,
             pid: 100,
             peer_pid: 101,
-            _pad: 0,
+            tgid: 0,
             comm: {
                 let mut c = [0u8; COMM_LEN];
                 c[..4].copy_from_slice(b"init");
@@ -370,6 +375,7 @@ mod tests {
     #[test]
     fn describe_is_human_readable_for_every_kind() {
         let fork = LifecycleEvent {
+            tgid: 0,
             ts_ns: 0,
             kind: LifecycleKind::Fork,
             pid: 1,
@@ -383,6 +389,7 @@ mod tests {
         let exec = exec(0, 10, "/usr/bin/ls");
         assert!(exec.describe().contains("/usr/bin/ls"));
         let exit = LifecycleEvent {
+            tgid: 0,
             ts_ns: 0,
             kind: LifecycleKind::Exit,
             pid: 7,

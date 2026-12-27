@@ -31,6 +31,8 @@ use crate::event::{is_runnable_state, SchedSwitch, IDLE_PID};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnCpuSlice {
     pub pid: u32,
+    /// Process ID if captured. Zero for an ordinary thread-only trace.
+    pub tgid: u32,
     pub comm: String,
     pub cpu: u32,
     pub start_ns: u64,
@@ -65,6 +67,8 @@ impl OnCpuSlice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskGap<S = String> {
     pub pid: u32,
+    /// Process ID if captured. Zero for an ordinary thread-only trace.
+    pub tgid: u32,
     pub comm: S,
     pub start_ns: u64,
     pub end_ns: u64,
@@ -90,7 +94,7 @@ impl<S> TaskGap<S> {
 /// switch. The resulting undercount is bounded by the window, and is reported
 /// as such rather than being papered over.
 pub fn reconstruct(events: &[SchedSwitch], window_end_ns: u64) -> Vec<OnCpuSlice> {
-    reconstruct_switches(events.iter().copied(), window_end_ns, &[])
+    reconstruct_switches(events.iter().copied(), window_end_ns, &[], &[])
 }
 
 /// Pair switches as they arrive. Keep just one open slice per CPU instead of
@@ -99,6 +103,7 @@ pub(crate) fn reconstruct_switches(
     events: impl Iterator<Item = SchedSwitch>,
     window_end_ns: u64,
     filter_pids: &[u32],
+    filter_tgids: &[u32],
 ) -> Vec<OnCpuSlice> {
     #[derive(Default)]
     struct CpuState {
@@ -113,7 +118,8 @@ pub(crate) fn reconstruct_switches(
         if let Some(mut slice) = state.running.take() {
             // A mismatch proves there was an unobserved switch. Neither
             // its duration nor the outgoing state belongs to this task.
-            if slice.pid == ev.prev_pid && slice.start_ns <= ev.ts_ns {
+            if slice.pid == ev.prev_pid && slice.tgid == ev.prev_tgid && slice.start_ns <= ev.ts_ns
+            {
                 slice.end_ns = ev.ts_ns;
                 slice.end_state = Some(ev.prev_state);
                 push_slice(&mut out, &mut state.previous, slice);
@@ -121,9 +127,12 @@ pub(crate) fn reconstruct_switches(
         }
         // The unlisted side of a filtered switch has an incomplete timeline,
         // even when the same neighbour happens to appear on both sides.
-        if filter_pids.is_empty() || filter_pids.contains(&ev.next_pid) {
+        if (filter_pids.is_empty() || filter_pids.contains(&ev.next_pid))
+            && (filter_tgids.is_empty() || filter_tgids.contains(&ev.next_tgid))
+        {
             state.running = Some(OnCpuSlice {
                 pid: ev.next_pid,
+                tgid: ev.next_tgid,
                 comm: ev.next_comm_str().to_owned(),
                 cpu: ev.cpu,
                 start_ns: ev.ts_ns,
@@ -156,7 +165,11 @@ fn push_slice(out: &mut Vec<OnCpuSlice>, prev: &mut Option<OnCpuSlice>, slice: O
         return;
     }
     if let Some(last) = prev.as_ref() {
-        if last.pid == slice.pid && last.cpu == slice.cpu && last.end_ns == slice.start_ns {
+        if last.pid == slice.pid
+            && last.tgid == slice.tgid
+            && last.cpu == slice.cpu
+            && last.end_ns == slice.start_ns
+        {
             let last = prev.as_mut().expect("checked above");
             last.end_ns = slice.end_ns;
             last.end_state = slice.end_state;
@@ -186,19 +199,20 @@ fn push_slice(out: &mut Vec<OnCpuSlice>, prev: &mut Option<OnCpuSlice>, slice: O
 /// between its slices on different CPUs are artefacts, and an idle CPU
 /// waiting for work is not scheduler latency.
 pub fn gaps(slices: &[OnCpuSlice]) -> Vec<TaskGap> {
-    let mut per_pid: HashMap<u32, Vec<&OnCpuSlice>> = HashMap::new();
+    let mut per_pid: HashMap<(u32, u32), Vec<&OnCpuSlice>> = HashMap::new();
     for s in slices.iter().filter(|s| !s.is_idle()) {
-        per_pid.entry(s.pid).or_default().push(s);
+        per_pid.entry((s.pid, s.tgid)).or_default().push(s);
     }
 
     let mut out = Vec::new();
-    for (pid, mut v) in per_pid {
+    for ((pid, tgid), mut v) in per_pid {
         v.sort_by_key(|s| s.start_ns);
         let Some(&first) = v.first() else { continue };
         let mut latest = first;
         out.extend(
             split_gap(
                 pid,
+                tgid,
                 &first.comm,
                 None,
                 first.start_ns,
@@ -212,6 +226,7 @@ pub fn gaps(slices: &[OnCpuSlice]) -> Vec<TaskGap> {
             out.extend(
                 split_gap(
                     pid,
+                    tgid,
                     &b.comm,
                     Some((latest.end_ns, latest.was_preempted())),
                     b.start_ns,
@@ -236,6 +251,7 @@ impl TaskGap<&str> {
     pub(crate) fn into_owned(self) -> TaskGap {
         TaskGap {
             pid: self.pid,
+            tgid: self.tgid,
             comm: self.comm.to_owned(),
             start_ns: self.start_ns,
             end_ns: self.end_ns,
@@ -249,6 +265,7 @@ impl TaskGap<&str> {
 /// name so reports and exports need no allocation per gap.
 pub(crate) fn split_gap(
     pid: u32,
+    tgid: u32,
     comm: &str,
     previous: Option<(u64, bool)>,
     end: u64,
@@ -259,6 +276,7 @@ pub(crate) fn split_gap(
     let runnable_at = if preempted { start } else { wake.max(start) };
     let gap = |start_ns, end_ns, runnable| TaskGap {
         pid,
+        tgid,
         comm,
         start_ns,
         end_ns,
@@ -461,6 +479,7 @@ mod tests {
         let slices = vec![
             OnCpuSlice {
                 pid: 1,
+                tgid: 0,
                 comm: "a".into(),
                 cpu: 0,
                 start_ns: 0,
@@ -470,6 +489,7 @@ mod tests {
             },
             OnCpuSlice {
                 pid: 1,
+                tgid: 0,
                 comm: "a".into(),
                 cpu: 0,
                 start_ns: 5,
@@ -484,6 +504,7 @@ mod tests {
     fn slice(pid: u32, cpu: u32, start_ns: u64, end_ns: u64, state: i64) -> OnCpuSlice {
         OnCpuSlice {
             pid,
+            tgid: 0,
             comm: "t".into(),
             cpu,
             start_ns,

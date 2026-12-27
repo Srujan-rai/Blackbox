@@ -57,6 +57,7 @@ pub struct Runtime {
 pub struct Capture {
     trigger: TriggerInfo,
     filter_pids: Vec<u32>,
+    filter_tgids: Vec<u32>,
     max_duration_ns: u64,
     events: Vec<SchedSwitch>,
     lifecycle: Vec<LifecycleEvent>,
@@ -127,6 +128,10 @@ impl Capture {
         );
         dump.runq_measured = self.runq_measured;
         dump.filter_pids = self.filter_pids;
+        if !self.filter_tgids.is_empty() {
+            dump.schema_version = blackbox_core::dump::PROCESS_SCHEMA_VERSION;
+            dump.filter_tgids = self.filter_tgids;
+        }
         dump
     }
 }
@@ -317,6 +322,7 @@ impl Runtime {
 
         Capture {
             filter_pids: self.config.bpf.filter_pids.clone(),
+            filter_tgids: self.config.bpf.filter_tgids.clone(),
             max_duration_ns: self.history.max_duration_ns(),
             trigger: TriggerInfo {
                 reason: trigger_reason.to_string(),
@@ -636,6 +642,7 @@ mod tests {
         let mut rt = runtime_in(&dir, None);
         assert!(rt.lifecycle().is_empty());
         rt.lifecycle_mut().push(LifecycleEvent {
+            tgid: 0,
             ts_ns: 1_000,
             kind: LifecycleKind::Exec,
             pid: 77,
@@ -677,6 +684,7 @@ mod tests {
         );
         for i in 0..200u32 {
             rt.lifecycle_mut().push(LifecycleEvent {
+                tgid: 0,
                 ts_ns: i as u64,
                 kind: LifecycleKind::Exit,
                 pid: i,
@@ -698,6 +706,7 @@ mod tests {
         rt.config.bpf.filter_pids = vec![42];
         let switch = |ts| SchedSwitch::new(ts, 0, 0, 42, 1, b"idle", b"worker");
         let life = |ts| LifecycleEvent {
+            tgid: 0,
             ts_ns: ts,
             kind: blackbox_core::LifecycleKind::Exec,
             pid: 42,

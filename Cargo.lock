@@ -159,12 +159,19 @@ dependencies = [
  "aya",
  "aya-log",
  "blackbox-core",
+ "btfparse",
  "clap",
  "nix",
  "serde_json",
  "thiserror 1.0.69",
  "toml",
 ]
+
+[[package]]
+name = "btfparse"
+version = "1.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb58753cb657327cef7fcabd72f88ea33adf32edee7d1e0c06301b685b498c75"
 
 [[package]]
 name = "bytes"
