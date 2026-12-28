@@ -197,6 +197,8 @@ jobs:
             - **Kernel:** Linux 5.15 or newer (BPF ring buffer + BTF + PSI).
             - **Privileges:** loading the BPF program needs `CAP_BPF` and
               `CAP_PERFMON`, or root. `blackbox report` needs no privileges.
+            - **glibc:** 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40,
+              RHEL 10). Older distributions need a source build.
 
             ### Contents
             - `blackbox` (CLI) and `blackboxd` (daemon)
