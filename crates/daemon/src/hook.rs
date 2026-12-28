@@ -174,11 +174,29 @@ fn run(cfg: &HookConfig, owner: u32, dump: &Path, reason: &str, detail: Option<&
         .stderr(Stdio::piped())
         // Its own group, so the timeout kills what it started too.
         .process_group(0);
-    let child = match command.spawn() {
+    let child = match spawn_retrying(&mut command) {
         Ok(child) => child,
         Err(err) => return Outcome::Failed(format!("{}: {err}", resolved.display())),
     };
     supervise(child, Duration::from_millis(cfg.timeout_ms), cfg.timeout_ms)
+}
+
+/// `spawn`, retried briefly on `ETXTBSY`: exec fails while any process
+/// holds the program open for writing, which includes a child forked
+/// elsewhere in this process in the instant before its own exec closes the
+/// inherited descriptor, or an admin replacing the script right then.
+fn spawn_retrying(command: &mut Command) -> std::io::Result<Child> {
+    const ETXTBSY: i32 = 26;
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Err(err) if err.raw_os_error() == Some(ETXTBSY) && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Wait for `child`, reading its output, killing its process group at
