@@ -94,6 +94,11 @@ longest scheduler delays
 - **True run-queue latency.** Measures wakeup and preemption to switch-in in
   the kernel, `runqlat` style, and reports p50/p90/p99/max plus the tasks
   that waited longest.
+- **Shows what changed.** `blackbox diff` compares a dump from a normal day
+  with the incident dump: CPU and scheduler delay per task, run-queue
+  latency per CPU, blocked time by kernel stack, block I/O and interrupt
+  time, each per second of its own window, and warns when the two dumps
+  cannot be compared.
 - **Opens in Perfetto.** `blackbox report --perfetto` emits Chrome JSON that
   loads directly in [ui.perfetto.dev](https://ui.perfetto.dev/), with
   per-task tracks, `runnable` slices where a task waited for a CPU, and
@@ -153,6 +158,8 @@ sudo blackbox dump -o incident.json # take a trace right now
 blackbox report incident.json       # read it as text
 blackbox report incident.json --perfetto > incident.perfetto.json
                                     # ...or drag this onto ui.perfetto.dev
+blackbox diff baseline.json incident.json
+                                    # what changed since a healthy dump
 
 sudo blackbox stop                  # clean shutdown
 ```
@@ -188,6 +195,7 @@ in `blackbox status`. Details, and a root drop-in for kernels before 5.8, in
 | `blackbox status` | Health, collection state, switch history in seconds, kernel drops, last trigger |
 | `blackbox dump [-o FILE]` | Write a trace now, to the dump directory or `FILE` |
 | `blackbox report FILE [--perfetto] [--top N] [--per-cpu]` | Text report, or Perfetto JSON |
+| `blackbox diff BASELINE INCIDENT [--top N]` | Compare a healthy dump with an incident dump: rates per second of each window, tasks matched by name, no daemon needed |
 | `blackbox stop` | Shut down cleanly: workers joined, socket and PID file removed |
 | `blackbox recover [--dir DIR] [-o FILE] [--all] [--list]` | Rebuild a dump from the on-disk journal, no daemon needed |
 

@@ -1,4 +1,5 @@
 use anyhow::Result;
+use blackbox_core::diff::{render_diff, DiffOptions};
 use blackbox_core::dump::Dump;
 use blackbox_core::ipc::{Request, Response, StatusInfo, DEFAULT_SOCKET_PATHS};
 use blackbox_core::perfetto::{write_chrome_json, ExportOptions};
@@ -58,6 +59,17 @@ enum Cmd {
         #[arg(long)]
         per_cpu: bool,
     },
+    /// Compare a dump from normal operation with one from an incident (no
+    /// daemon needed)
+    Diff {
+        /// Dump taken while the machine was healthy
+        baseline: PathBuf,
+        /// Dump taken during the incident
+        incident: PathBuf,
+        /// Limit number of rows in tables
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
     /// Rebuild a dump from the on-disk journal, with no daemon running
     /// (after a crash, kill or reboot)
     Recover {
@@ -85,6 +97,18 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
+}
+
+/// Read and validate a dump of any supported schema version.
+fn load_dump(file: &Path) -> Result<Dump> {
+    let bytes = fs::read(file).map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
+    // Release the input buffer before reconstructing the trace.
+    let dump: Dump =
+        serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    drop(bytes);
+    dump.validate()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    Ok(dump)
 }
 
 // Explicit sockets must never fall back to a system daemon, even during stop.
@@ -541,9 +565,7 @@ fn main() -> Result<()> {
             top,
             per_cpu,
         } => {
-            // Release the input buffer before reconstructing the trace.
-            let dump: Dump = serde_json::from_slice(&fs::read(&file)?)?;
-            dump.validate().map_err(|e| anyhow::anyhow!(e))?;
+            let dump = load_dump(&file)?;
             if perfetto {
                 let mut out =
                     std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
@@ -556,6 +578,15 @@ fn main() -> Result<()> {
                     render_report_with(&dump, ReportOptions { top, per_cpu })
                 );
             }
+        }
+        Cmd::Diff {
+            baseline,
+            incident,
+            top,
+        } => {
+            let baseline = load_dump(&baseline)?;
+            let incident = load_dump(&incident)?;
+            println!("{}", render_diff(&baseline, &incident, DiffOptions { top }));
         }
         Cmd::Recover {
             dir,

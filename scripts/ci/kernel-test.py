@@ -687,6 +687,30 @@ def capabilities_with(uid, tracefs_mode):
     print("Capabilities passed")
 
 
+def diff_check():
+    # One dump at rest, one under a named busybox spinner. The diff must load
+    # both, match tasks by name and show the spinner as new.
+    # Bursts with sleeps between them: the spinner must switch out inside
+    # the window for its on-CPU time to be recorded.
+    spin = ("printf diffspin > /proc/$$/comm; n=0; while [ $n -lt 40 ]; do "
+            "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; "
+            "/bin/busybox usleep 10000; n=$((n+1)); done")
+    with recording():
+        time.sleep(1.5)
+        cli("dump", "-o", "/tmp/idle.json")
+        subprocess.run(["/bin/busybox", "sh", "-c", spin], check=True, timeout=60)
+        time.sleep(0.2)
+        cli("dump", "-o", "/tmp/busy.json")
+    out = cli("diff", "/tmp/idle.json", "/tmp/busy.json", "--top", "1000")
+    print(out)
+    assert "matched by name (comm), not pid" in out
+    assert "different hosts" not in out and "different boots" not in out
+    task = out.split("\ncpu by task\n")[1].split("\n\n\n")[0]
+    rows = [l for l in task.splitlines() if l.endswith("  diffspin")]
+    assert rows and "new" in rows[0], task
+    print("Diff passed:", rows[0].strip())
+
+
 smoke()
 if mode == "smoke":
     # The guest's root comes from an initramfs built without root: owned by
@@ -703,6 +727,7 @@ if mode == "smoke":
     process_scope()
     cgroup_attribution()
     cgroup_scope()
+    diff_check()
 elif mode == "bench":
     for pid in ("", "999999"):
         subprocess.run(["bash", "/bench.sh"], check=True,

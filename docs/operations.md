@@ -212,6 +212,44 @@ for each process that ran.
 Open the Perfetto file by dragging it onto <https://ui.perfetto.dev/>.
 Lifecycle events appear there as instant markers on each process's track.
 
+## Comparing with a baseline
+
+A dump on its own says what the machine was doing; it does not say what
+was unusual. Keep a dump from a normal period and compare the incident
+dump against it. No daemon is needed.
+
+```sh
+# Once, while the machine is healthy and under its usual load:
+sudo blackbox dump -o /var/lib/blackbox/baseline.json
+
+# During or after an incident:
+sudo blackbox diff /var/lib/blackbox/baseline.json /var/lib/blackbox/dumps/blackbox.json
+sudo blackbox diff baseline.json incident.json --top 20   # longer tables
+```
+
+Take the baseline with the same config as the daemon that records
+incidents, at a comparable time of day, and retake it after a deploy or a
+kernel update. Keep it outside `dump.dir` so `keep_last` never prunes it.
+
+- Every rate is per second of its own dump's window, so a 30 s baseline
+  and a 4 s incident dump compare directly. Switch-derived rates use the
+  span the switch history covers, not the lifecycle window.
+- Tasks are matched by name (`comm`), not pid, because pids differ between
+  recordings; threads with the same name are added up. Process-scoped dumps
+  match by `process/thread` name. Rows are ranked by the size of the change;
+  `new` and `gone` mark names present in only one dump.
+- CPU per task is a share of one CPU, as in `top`. Scheduler delay is
+  runnable time per second. Run-queue latency compares p50/p90/p99/max and
+  p99 per CPU. Kernel stacks are matched by function names without offsets.
+  Block I/O compares p99 latency and request rate per device and operation;
+  interrupt time compares each CPU's share.
+- The `comparability` section comes first. It warns about different hosts,
+  boots or kernels, a different scope (filters, cgroups), a source
+  (run-queue latency, stacks, block I/O, interrupts) recorded in only one
+  dump, less than a second of switch history, and more than 1% of switches
+  lost to kernel drops. A source present on one side only is not compared.
+- `blackbox diff` accepts every schema the reader does (1 to 5).
+
 ## Recovering after a crash
 
 With `[journal].enabled = true` ([configuration](configuration.md#journal))
