@@ -23,6 +23,11 @@ These are numbers from a **shared, busy developer workstation**, not a quiet
 lab box. Treat the percentage deltas as indicative and the method as the
 deliverable. Reproduce it on hardware you control for numbers you can quote.
 
+Each release also measures itself: the release pipeline benchmarks every
+supported kernel in a VM and attaches the tables to the release. Those
+numbers answer a different question; see
+[Release measurements](#release-measurements).
+
 ## Offline reporting and dump memory
 
 The following local replay isolates userspace work. It used release builds
@@ -134,9 +139,76 @@ figures describe the cost of rejecting unrelated switches. A selected
 task that switches frequently still generates records. Virtualization
 and CPU affinity differ from the workstation run above.
 
-Reproduce with `scripts/ci/kernel-vm.sh 7.0 bench` after the
-[VM setup](validation.md#live-kernel-matrix). The guest verifies the
-configured scope and the absence of switches in the filtered dump.
+The release pipeline now re-measures the filter on every supported kernel
+for each release; see [Release measurements](#release-measurements).
+`scripts/ci/kernel-vm.sh 7.0 bench` runs that measurement locally after
+the [VM setup](validation.md#live-kernel-matrix), alternating untraced
+and traced runs rather than running them in two blocks as above. The guest
+verifies the configured scope and the absence of switches in the filtered
+dump.
+
+## Release measurements
+
+The [release workflow](../.github/workflows/release.yml) measures the
+packaged build on every supported kernel (5.15, 6.1, 6.8 and 7.0) and
+attaches `measurements.md` and the raw `measurements.json` to the GitHub
+release. The release notes carry a short summary. It runs on every `v*`
+tag and on any ref through `workflow_dispatch`, never on pull requests.
+
+Each kernel boots in its own four-vCPU QEMU guest on a GitHub-hosted
+runner, with KVM when the runner exposes it
+(`scripts/ci/kernel-vm.sh <kernel> bench`). The guest runs `bench.sh` for
+the `switch` and `cpu` scenarios in seven configurations: default
+(machine-wide), `filter_pids = [999999]` (matching nothing), and each
+opt-in source on its own: `cgroups`, `stacks`, `block_io`, `irq`,
+`cmdlines`. Every configuration gets its own untraced baseline: seven
+untraced and seven traced runs of 100,000 `switch` rounds or 200,000
+`cpu` rounds, taking turns (`ALTERNATE=1`, a fresh daemon for each traced
+run) so that drift on the shared runner lands on both sides. Both
+workload threads run on vCPU 0 and the daemon on vCPUs 2 and 3.
+
+A table cell is the change in median elapsed time, traced against
+untraced, followed by the interquartile range of all 49 traced/untraced
+pairs as the spread. A cell marked † had kernel drops during the timed
+runs. A second table gives the daemon's CPU, and the supported-kernel
+table records, for each kernel, the package booted, how many programs the
+default configuration attached, which opt-in sources attached in the
+smoke test, and whether the smoke test passed. A failed smoke test on
+any supported kernel stops the release.
+
+Read these numbers differently from the workstation figures above:
+
+- **They include virtualisation.** Every switch in a guest costs more
+  than on bare metal, and the guest's vCPUs are themselves scheduled by a
+  host shared with other tenants. Absolute times are slower and the
+  relative overhead can differ from a bare-metal host in either direction.
+- **They are noisier.** The runner is shared and its hardware is not
+  fixed. The spread column says how much; a change smaller than the
+  spread is not a result.
+- **Compare them release to release, not with bare metal.** The method,
+  workload, VM shape and kernels stay fixed, so a jump between releases
+  points at the code. For a number to quote for your own machines, run
+  `scripts/bench.sh` on them.
+- **TCG fallback.** If a runner has no usable `/dev/kvm`, the guest runs
+  under QEMU software emulation with fewer rounds and five runs per side,
+  and the kernel's column is labelled TCG. Those cells say whether a
+  configuration works, not what it costs.
+- **Idle sources cost little here by design.** The guest has no disk
+  traffic and runs no commands during the timed runs, so `block_io` and
+  `cmdlines` show the cost of having their hooks attached, not of a busy
+  disk or a fork-heavy build.
+
+[`scripts/ci/measurements.py`](../scripts/ci/measurements.py) builds the
+tables from the VM result lines. To produce them locally after the
+[VM setup](validation.md#live-kernel-matrix):
+
+```sh
+for kernel in 5.15 6.1 6.8 7.0; do
+    RESULTS=results.jsonl scripts/ci/kernel-vm.sh "$kernel"
+    RESULTS=results.jsonl scripts/ci/kernel-vm.sh "$kernel" bench
+done
+python3 scripts/ci/measurements.py results.jsonl --markdown measurements.md
+```
 
 ## Bugs this benchmark found
 
@@ -209,9 +281,11 @@ sudo scripts/bench.sh                       # 200k rounds, 5 reps per phase
 sudo ROUNDS=500000 REPS=7 scripts/bench.sh  # tighter
 sudo SCENARIO=cpu scripts/bench.sh          # the control
 sudo FILTER_PIDS=999999 scripts/bench.sh    # the filter mitigation
+sudo STACKS=1 scripts/bench.sh              # one opt-in source (also CGROUPS,
+                                            # BLOCK_IO, IRQ, CMDLINES)
 ```
 
 `bench.sh` refuses to run if a `blackboxd` is already up, so the baseline is
 genuinely untraced. See the header of the script for every environment override
 (`BIN_DIR`, `REPS`, `ROUNDS`, `SCENARIO`, `PIN_BENCH`, `PIN_DAEMON`,
-`FILTER_PIDS`, …).
+`FILTER_PIDS`, `RESULT_JSON`, …).

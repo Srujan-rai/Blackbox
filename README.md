@@ -298,6 +298,10 @@ switch rate, not CPU load.
 | Memory | Switch history holds up to `max_events x 88 B` of records plus queue overhead |
 
 Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md).
+Every release also attaches per-kernel overhead and supported-kernel tables
+measured in VMs by the release pipeline; see
+[Release measurements](docs/overhead.md#release-measurements) for how to read
+them.
 
 ## Limitations
 
