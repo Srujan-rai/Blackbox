@@ -3,6 +3,7 @@ pub mod bpf;
 mod cgroupfs;
 pub mod collect;
 pub mod journal;
+pub mod privilege;
 pub mod runtime;
 mod task_layout;
 

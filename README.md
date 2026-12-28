@@ -109,7 +109,8 @@ longest scheduler delays
 ## Quick start
 
 **Requirements:** Linux 5.15+ with BTF (`/sys/kernel/btf/vmlinux`), and root
-or `CAP_BPF` + `CAP_PERFMON` to load the BPF program.
+or `CAP_BPF` + `CAP_PERFMON` (plus read access to tracefs) to load the BPF
+program; the systemd unit runs it as an unprivileged user with exactly those.
 
 ### Install a release
 
@@ -162,12 +163,22 @@ owner-only (`0600`), so read them with `sudo blackbox report ...`.
 ### Run it as a service
 
 ```sh
+sudo install -m644 contrib/blackbox.sysusers.conf /usr/lib/sysusers.d/blackbox.conf
+sudo systemd-sysusers               # creates the blackbox system user
+sudo install -m644 contrib/blackbox.sysctl.conf /etc/sysctl.d/60-blackbox.conf
+sudo sysctl --system                # Debian/Ubuntu: let CAP_PERFMON attach tracepoints
 sudo install -m644 contrib/blackboxd.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now blackboxd
 ```
 
-The unit uses `RuntimeDirectory=blackbox`, `Restart=on-failure` and a
-conservative sandbox (`NoNewPrivileges`, `ProtectSystem`, `ProtectHome`).
+The unit runs the daemon as the unprivileged `blackbox` user with only
+`CAP_BPF`, `CAP_PERFMON`, `CAP_DAC_READ_SEARCH` (tracefs) and `CAP_SYSLOG`
+(kernel stack symbols), `NoNewPrivileges` and a strict sandbox
+(`ProtectSystem=strict`, `ProtectHome`, no network). Socket and PID file live
+in `/run/blackbox`, dumps in `/var/lib/blackbox/dumps`. `blackbox dump` and
+`stop` work for root and the `blackbox` user. A missing capability is named
+in `blackbox status`. Details, and a root drop-in for kernels before 5.8, in
+[docs/operations.md](docs/operations.md#run-under-systemd).
 
 ## Commands
 

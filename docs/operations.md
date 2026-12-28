@@ -5,15 +5,117 @@ Practical notes for running `blackboxd` on a real machine.
 ## Privileges
 
 Loading and attaching the BPF program is the only privileged operation.
+Reading PSI (`/proc/pressure`) and generating reports need **no** privileges.
 
-- Simplest: run as **root** (`sudo blackbox start`, or the systemd unit).
-- Least privilege: run with **`CAP_BPF` + `CAP_PERFMON`** (Linux 5.8+). The
-  daemon needs read access to tracefs as well.
-- Reading PSI (`/proc/pressure`) and generating reports need **no** privileges.
+- Recommended: the systemd unit (`contrib/blackboxd.service`), which runs the
+  daemon as the unprivileged `blackbox` user with four capabilities and
+  nothing else (Linux 5.8 or newer). See [Run under systemd](#run-under-systemd).
+- Simplest: run as **root** (`sudo blackbox start`). Also the only option on
+  kernels before 5.8, which have no `CAP_BPF` or `CAP_PERFMON`.
+
+| Capability | What for | Without it |
+|---|---|---|
+| `CAP_BPF` | Creating BPF maps and loading programs | Nothing attaches: `bpf_attached: false`, reason `CAP_BPF missing` |
+| `CAP_PERFMON` | Tracing programs (tracepoints and raw tracepoints), kernel memory reads, kernel stack traces, the perf events tracepoints attach through | Nothing attaches: reason `CAP_PERFMON missing` |
+| `CAP_DAC_READ_SEARCH` | Reading tracefs (`/sys/kernel/tracing`, `0700 root` on most distributions): every tracepoint is attached by an id read from there, and fork, wakeup and block I/O layouts come from its `format` files | Tracepoints cannot attach. A plain config fails with reason `CAP_DAC_READ_SEARCH missing`; with `[bpf].stacks`, `filter_tgids` or cgroups the switch hook is a raw tracepoint and still attaches, and status warns that fork/exec/exit, block I/O and interrupts are lost |
+| `CAP_SYSLOG` | Kernel symbol addresses in `/proc/kallsyms`, only for `[bpf].stacks` | Stacks still record, but every frame prints as `?`; status warns `CAP_SYSLOG missing` |
+
+One kernel setting matters as well. Every non-raw tracepoint attaches
+through `perf_event_open`, and Debian and Ubuntu add
+`kernel.perf_event_paranoid` levels above 2 (Debian defaults to 3, Ubuntu
+to 4) at which many of their kernels accept only `CAP_SYS_ADMIN`, not
+`CAP_PERFMON`. In the kernel VM tests that is Debian 6.1 and Ubuntu 5.15
+and 6.8; Ubuntu 7.0 accepts `CAP_PERFMON`. The daemon then attaches what it
+can (with `[bpf].stacks`, filters or cgroups the switch hook is a raw
+tracepoint and still works) and `blackbox status` says `perf_event_open
+refused tracepoints ... kernel.perf_event_paranoid is 4`. Fix it with
+`kernel.perf_event_paranoid = 2`, the upstream default
+(`contrib/blackbox.sysctl.conf`), or run as root with
+`contrib/blackboxd-root.conf`.
+
+`CAP_SYS_ADMIN` (root) covers `CAP_BPF` and `CAP_PERFMON`; a root daemon also
+reads tracefs and kernel symbols. `CAP_SYSLOG` can be dropped from the unit
+when stacks are off. `CAP_DAC_READ_SEARCH` lets the daemon read any file; the
+unit's `ProtectSystem=strict` and `ProtectHome=yes` keep it from writing
+anywhere but its own directories, and it never reads files other than
+tracefs, `/proc`, `/sys`, its config and the BPF object.
 
 `blackbox status` says `bpf collection: attached` when collection is live, or
-`NOT attached` with a reason. A permissions problem and a missing object file
-produce different reasons, so the message tells you which one you have.
+`NOT attached` with a reason. A missing capability is named in that reason
+(and in the daemon log, which also states the uid and capabilities it runs
+with at startup), so a permissions problem and a missing object file read
+differently. Partial losses appear as `warning` lines under the collection
+state.
+
+### Run under systemd
+
+```sh
+sudo install -m755 blackbox blackboxd /usr/local/bin/
+sudo install -d /usr/local/lib/blackbox /etc/blackbox
+sudo install -m644 blackbox-bpf.o /usr/local/lib/blackbox/
+sudo install -m644 examples/config.toml /etc/blackbox/config.toml
+
+# The service user and group, from the sysusers.d snippet.
+sudo install -m644 contrib/blackbox.sysusers.conf /usr/lib/sysusers.d/blackbox.conf
+sudo systemd-sysusers
+
+# Debian and Ubuntu kernels that refuse CAP_PERFMON above level 2 (see above).
+sudo install -m644 contrib/blackbox.sysctl.conf /etc/sysctl.d/60-blackbox.conf
+sudo sysctl --system
+
+sudo install -m644 contrib/blackboxd.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now blackboxd
+blackbox status
+```
+
+Without `systemd-sysusers`, `sudo useradd --system --no-create-home --shell
+/usr/sbin/nologin blackbox` creates the same user.
+
+What the unit sets up:
+
+- `User=blackbox`, `AmbientCapabilities=` and `CapabilityBoundingSet=` with the
+  four capabilities above, `NoNewPrivileges=yes`.
+- `RuntimeDirectory=blackbox` creates `/run/blackbox` (mode `0755`, owned by
+  `blackbox`) for the control socket and PID file. The daemon leaves a
+  directory it did not create untouched and makes the socket `0666`, so any
+  local user can run `blackbox status`.
+- `StateDirectory=blackbox` creates `/var/lib/blackbox`, owned by `blackbox`;
+  the default dump directory `/var/lib/blackbox/dumps` is created inside it.
+  Dumps there are `0600` and owned by `blackbox`, so read them with `sudo
+  blackbox report ...`.
+- `ProtectSystem=strict`: the rest of the file system is read-only to the
+  daemon. A `[dump].dir` elsewhere needs a `ReadWritePaths=` line in a
+  drop-in (`systemctl edit blackboxd`) and must be writable by `blackbox`.
+- `LimitMEMLOCK=infinity`: kernels before 5.11 charge BPF maps to the locked
+  memory limit, which the service user cannot raise itself.
+
+Who may do what with the service running: `blackbox status` works for every
+local user. `blackbox dump` and `blackbox stop` are allowed for root and the
+`blackbox` user (the daemon's owner, checked with `SO_PEERCRED`); everyone
+else gets `permission denied` unless `[ipc].restrict_mutations = false`.
+`blackbox dump -o PATH` writes as the `blackbox` user inside the sandbox, so
+the path must be somewhere that user may write and the unit does not make
+read-only, such as `/var/lib/blackbox`. A path elsewhere (`/tmp`, a home
+directory) fails with `Read-only file system`; take a plain `sudo blackbox
+dump` and copy the file out of the dump directory instead.
+
+Check the result:
+
+```sh
+systemctl show -p User,AmbientCapabilities blackboxd
+grep Cap /proc/$(cat /run/blackbox/blackboxd.pid)/status
+journalctl -u blackboxd | grep 'running as uid'
+blackbox status        # "bpf collection    attached", no warning lines
+```
+
+On kernels before 5.8, install `contrib/blackboxd-root.conf` as a drop-in
+(`/etc/systemd/system/blackboxd.service.d/root.conf`), which runs the same
+unit as root with the capabilities a root daemon needs.
+
+The unit's hardening leaves out three common options on purpose:
+`PrivateTmp` (a `dump -o /tmp/...` would land in a private `/tmp` and look
+like it succeeded), `ProtectKernelTunables` (it hides `/proc/kallsyms`) and
+`ProtectKernelLogs` (it removes `CAP_SYSLOG` from the bounding set).
 
 ## Private control socket
 
@@ -145,7 +247,10 @@ blackbox report /root/incident.json
 
 | Symptom | Likely cause |
 |---|---|
-| `bpf_attached: false`, reason mentions privileges | Not root and missing `CAP_BPF`/`CAP_PERFMON`. |
+| `bpf_attached: false`, reason names a capability | Not root and that capability is missing; see [Privileges](#privileges). Under the unit, check `AmbientCapabilities=` was not overridden by a drop-in. |
+| `perf_event_open refused tracepoints` | `kernel.perf_event_paranoid` above 2 on a kernel that wants `CAP_SYS_ADMIN` there; see [Privileges](#privileges). |
+| `warning  CAP_SYSLOG missing` | `[bpf].stacks` is on but `/proc/kallsyms` hides addresses from the daemon: stack frames print as `?`. Grant `CAP_SYSLOG`. |
+| `dump -o PATH` fails with `Read-only file system` | The systemd unit's sandbox; write under `/var/lib/blackbox` or use the dump directory. |
 | `bpf_attached: false`, reason mentions the object | Object not found, or built for a different kernel/BTF. Rebuild with `./crates/bpf/build.sh release`. |
 | `bpf_attached: true`, `events retained 0` | Nothing is switching on the visible tasks, or the very first batch has not landed yet. If `status` shows `scope N pid(s)`, only events involving those pids are retained — a quiet or absent process explains an empty window instantly. |
 | No lifecycle events in a dump | Expected when the window contains no forks/execs/exits; the section only renders when there is at least one. |
@@ -153,7 +258,7 @@ blackbox report /root/incident.json
 | Window much shorter than `max_seconds` | `max_events` is the binding cap; raise it. |
 | `kernel drops` shows `0` | Good: the BPF program counts records it could not queue (ring buffer full) in its per-CPU `DROPS` map, and the daemon reads it every second. A BPF object built before `DROPS` existed always reads 0, so on an old object check `events_evicted` and `window.truncated` instead. |
 | `blackbox status` says the daemon is unreachable | Check the socket path it lists; a non-root daemon falls back to `/tmp/blackboxd.sock`. A root-started daemon creates `/run/blackbox` and the socket itself with permissive modes (`0755` dir, `0666` socket, from v0.2.1) so the CLI works unprivileged; if a 0600-type `Permission denied` appears, a stale daemon from before v0.2.1 is listening — restart it. Sysadmins who pre-create `/run/blackbox` with a stricter mode control exactly who can reach the socket. |
-| `dump` or `stop` answers `permission denied` | Expected since v0.2.3: mutating requests are gated to the daemon's owner and root via `SO_PEERCRED` (`status` stays open). Rerun with `sudo`, or set `[ipc].restrict_mutations = false` in the config on a single-user box. |
+| `dump` or `stop` answers `permission denied` | Expected since v0.2.3: mutating requests are gated to the daemon's owner (the `blackbox` user under the systemd unit) and root via `SO_PEERCRED` (`status` stays open). Rerun with `sudo`, or set `[ipc].restrict_mutations = false` in the config on a single-user box. |
 
 | `blackbox stop` says the daemon is still listening | A worker is stuck joining; the daemon's own deadline is the poll timeout. Check `/var/log/blackbox/blackboxd.log`, then signal the pid from the PID file (`sudo kill $(cat /run/blackbox/blackboxd.pid)`). |
 | `status` shows the journal `FAILING` | The journal directory is unwritable or the disk is full. Recording continues in memory, the journal retries every flush, and on a full disk it deletes its oldest segment and lowers its budget to what fitted. Free space or fix the directory; the line clears on the next successful flush. |

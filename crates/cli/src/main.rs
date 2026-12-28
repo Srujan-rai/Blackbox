@@ -316,6 +316,13 @@ fn print_status(info: StatusInfo) {
             None => println!("  reason          starting up (no verdict yet)"),
         }
     }
+    // Warnings describe a collection that runs with parts missing; when
+    // nothing attached, the reason above already says why.
+    if info.bpf_attached {
+        for warning in &info.privilege_warnings {
+            println!("  warning         {warning}");
+        }
+    }
     println!();
     println!("ring buffer");
     println!("  events retained {}", info.events_recorded);

@@ -179,6 +179,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         runq,
         mut block,
         irq,
+        notes,
     } = match load_scoped(
         &object,
         filter_pids,
@@ -202,6 +203,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     let latency_enabled = {
         let mut rt = lock_runtime(&runtime);
         rt.set_bpf_status(true, None);
+        rt.add_privilege_warnings(notes);
         rt.set_runq_measured(runq);
         rt.set_block_io_active(block.is_some());
         rt.set_irq_active(irq.is_some());

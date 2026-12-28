@@ -28,6 +28,9 @@ pub struct Loaded {
     pub block: Option<RingBuf<MapData>>,
     /// Cumulative per-CPU interrupt time (`[bpf].irq`), or `None`.
     pub irq: Option<PerCpuArray<MapData, u64>>,
+    /// Hooks lost to a privilege refusal while the rest attached, for
+    /// `blackbox status` (e.g. tracepoints refused by `perf_event_open`).
+    pub notes: Vec<String>,
 }
 
 /// Slots in the BPF `DROPS` per-CPU array; mirrors the BPF crate.
@@ -217,6 +220,7 @@ pub(crate) fn load_scoped(
             .context("bpf.cmdlines requires a newer BPF object")?;
         Array::<_, [u32; 4]>::try_from(map)?.set(0, layout, 0)?;
     }
+    let mut notes = Vec::new();
     for event in [
         "sched_process_fork",
         "sched_process_exec",
@@ -224,6 +228,7 @@ pub(crate) fn load_scoped(
     ] {
         if let Err(err) = attach_required(&mut ebpf, event, "sched", event) {
             eprintln!("blackboxd: lifecycle tracepoint {event} not available: {err:#}");
+            note_refusal(&mut notes, "fork/exec/exit", &err);
         }
     }
     // Run-queue latency needs both wakeup paths: without sched_wakeup_new a
@@ -249,8 +254,8 @@ pub(crate) fn load_scoped(
             })
     };
 
-    let block = block_io && attach_block_io(&mut ebpf);
-    let irq = irq && attach_irq(&mut ebpf);
+    let block = block_io && attach_block_io(&mut ebpf, &mut notes);
+    let irq = irq && attach_irq(&mut ebpf, &mut notes);
 
     let events_map = ebpf
         .take_map("EVENTS")
@@ -293,12 +298,23 @@ pub(crate) fn load_scoped(
         runq,
         block,
         irq,
+        notes,
     })
+}
+
+/// Record that `what` was lost because `perf_event_open` refused it, once.
+fn note_refusal(notes: &mut Vec<String>, what: &str, err: &anyhow::Error) {
+    if let Some(why) = crate::privilege::perf_refusal(err) {
+        let note = format!("{what} not recorded: {why}");
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
 }
 
 /// Enable and attach the interrupt-time programs. Best-effort, like block
 /// I/O: on failure the daemon logs why and records everything else.
-fn attach_irq(ebpf: &mut Ebpf) -> bool {
+fn attach_irq(ebpf: &mut Ebpf, notes: &mut Vec<String>) -> bool {
     let attached = ebpf
         .map_mut("IRQ_ON")
         .ok_or_else(|| anyhow!("the BPF object predates interrupt time"))
@@ -318,6 +334,7 @@ fn attach_irq(ebpf: &mut Ebpf) -> bool {
         Ok(()) => true,
         Err(err) => {
             eprintln!("blackboxd: interrupt time not recorded: {err:#}");
+            note_refusal(notes, "interrupt time", &err);
             false
         }
     }
@@ -343,7 +360,7 @@ pub fn read_irq(map: &PerCpuArray<MapData, u64>) -> Vec<blackbox_core::irq::Coun
 
 /// Configure and attach the block I/O programs. Best-effort: on failure the
 /// daemon logs why and records switches without block I/O.
-fn attach_block_io(ebpf: &mut Ebpf) -> bool {
+fn attach_block_io(ebpf: &mut Ebpf, notes: &mut Vec<String>) -> bool {
     // `rwbs` moved when `ioprio` was added in front of it; read where.
     let Some(rwbs) = tracefs::read_field_offset("block", "block_rq_complete", "rwbs") else {
         eprintln!("blackboxd: cannot read block_rq_complete's format; block I/O not recorded");
@@ -363,6 +380,7 @@ fn attach_block_io(ebpf: &mut Ebpf) -> bool {
         Ok(()) => true,
         Err(err) => {
             eprintln!("blackboxd: block I/O not recorded: {err:#}");
+            note_refusal(notes, "block I/O", &err);
             false
         }
     }
@@ -461,11 +479,26 @@ fn attach_required(ebpf: &mut Ebpf, program: &str, category: &str, event: &str) 
 /// Permission denied" does not tell anyone what to do next, and a daemon that
 /// will run degraded owes them that, because the alternative is reading logs
 /// to find out why `events_recorded` never climbs.
+///
+/// A missing capability or unreadable tracefs is named first: the kernel
+/// reports those as a bare `EPERM`, and aya reports an unreadable tracefs as
+/// "tracefs not found", so the error alone would point the wrong way.
 pub fn describe_failure(err: &anyhow::Error, object: &Path) -> String {
+    let mut causes = crate::privilege::bpf_blockers();
+    if causes.is_empty() {
+        causes.extend(crate::privilege::perf_refusal(err));
+    }
+    explain_failure(err, object, &causes)
+}
+
+fn explain_failure(err: &anyhow::Error, object: &Path, blockers: &[String]) -> String {
     let mut msg = format!(
         "cannot collect sched_switch events from {}: {err:#}",
         object.display()
     );
+    if !blockers.is_empty() {
+        return format!("{} ({msg})", blockers.join("; "));
+    }
 
     // Walk the chain for the underlying io errors: the causes an operator can
     // actually fix are permissions, a missing file, and a missing tracefs.
@@ -479,7 +512,7 @@ pub fn describe_failure(err: &anyhow::Error, object: &Path) -> String {
     if kinds.contains(&std::io::ErrorKind::PermissionDenied) || text.contains("not permitted") {
         msg.push_str(
             "; loading BPF needs root or CAP_BPF+CAP_PERFMON, \
-             and attaching needs read access to tracefs",
+             and attaching needs read access to tracefs (CAP_DAC_READ_SEARCH)",
         );
     } else if text.contains("tracefs") {
         msg.push_str("; tracefs is not mounted — mount -t tracefs tracefs /sys/kernel/tracing");
@@ -512,9 +545,10 @@ mod tests {
 
     #[test]
     fn permission_errors_get_the_capabilities_hint() {
-        let msg = describe_failure(
+        let msg = explain_failure(
             &err_with_io(std::io::ErrorKind::PermissionDenied),
             Path::new("./blackbox-bpf.o"),
+            &[],
         );
         assert!(msg.contains("CAP_BPF"), "got: {msg}");
         assert!(
@@ -528,15 +562,16 @@ mod tests {
         // bpf(2) failures surface as raw os errors ("Operation not
         // permitted") rather than a kind we can downcast through every layer.
         let err = anyhow::Error::msg("BPF syscall error: Operation not permitted (os error 1)");
-        let msg = describe_failure(&err, Path::new("/x/blackbox-bpf.o"));
+        let msg = explain_failure(&err, Path::new("/x/blackbox-bpf.o"), &[]);
         assert!(msg.contains("CAP_BPF"), "got: {msg}");
     }
 
     #[test]
     fn missing_object_gets_the_rebuild_hint() {
-        let msg = describe_failure(
+        let msg = explain_failure(
             &err_with_io(std::io::ErrorKind::NotFound),
             &PathBuf::from("/nowhere/blackbox-bpf.o"),
+            &[],
         );
         assert!(msg.contains("build.sh"), "got: {msg}");
     }
@@ -544,16 +579,30 @@ mod tests {
     #[test]
     fn missing_tracefs_gets_a_mount_command() {
         let err = anyhow::Error::msg("tracefs not found");
-        let msg = describe_failure(&err, Path::new("./blackbox-bpf.o"));
+        let msg = explain_failure(&err, Path::new("./blackbox-bpf.o"), &[]);
         assert!(msg.contains("mount -t tracefs"), "got: {msg}");
     }
 
     #[test]
     fn unrecognised_failures_still_report_the_full_chain() {
         let err = anyhow::Error::msg("some novel kernel refusal");
-        let msg = describe_failure(&err, Path::new("./blackbox-bpf.o"));
+        let msg = explain_failure(&err, Path::new("./blackbox-bpf.o"), &[]);
         assert!(msg.contains("some novel kernel refusal"), "got: {msg}");
         // No hint is better than a wrong one.
         assert!(!msg.contains("CAP_BPF"), "got: {msg}");
+    }
+
+    #[test]
+    fn missing_privileges_come_first_and_replace_the_generic_hint() {
+        // aya's message for an unreadable tracefs; the hint would say mount it.
+        let err = anyhow::Error::msg("tracefs not found");
+        let blockers = ["CAP_DAC_READ_SEARCH missing: tracefs is not readable".to_string()];
+        let msg = explain_failure(&err, Path::new("./blackbox-bpf.o"), &blockers);
+        assert!(msg.starts_with("CAP_DAC_READ_SEARCH missing"), "got: {msg}");
+        assert!(
+            msg.contains("tracefs not found"),
+            "keeps the raw error: {msg}"
+        );
+        assert!(!msg.contains("mount -t tracefs"), "got: {msg}");
     }
 }
