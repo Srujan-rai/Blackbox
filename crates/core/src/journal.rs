@@ -256,89 +256,116 @@ pub fn encode_header(header: &SegmentHeader) -> Vec<u8> {
     out
 }
 
-/// A batch as one or more frames. Large batches are split by switches;
-/// lifecycle, block I/O and interrupt records ride in the first frame, and
-/// each frame carries the stacks and cgroup names its own switches use.
+/// A batch as one or more frames, none larger than the reader accepts.
 pub fn encode_batch(batch: &Batch) -> Vec<Vec<u8>> {
-    let chunks: Vec<&[SchedSwitch]> = if batch.switches.is_empty() {
-        vec![&[]]
-    } else {
-        batch.switches.chunks(MAX_SWITCHES_PER_FRAME).collect()
-    };
-    let several = chunks.len() > 1;
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, switches)| {
-            let mut meta = BatchMeta {
-                lifecycle: Vec::new(),
-                block_io: Vec::new(),
-                irq: Vec::new(),
-                stacks: Vec::new(),
-                cgroups: Vec::new(),
-                block_devices: Vec::new(),
-                ..batch.meta.clone()
-            };
-            if i == 0 {
-                // The first chunk of each; the rest follow in frames of
-                // their own, so no frame grows without bound.
-                let first = extra_chunks(batch).next().unwrap_or_default();
-                meta.lifecycle = first.lifecycle;
-                meta.block_io = first.block_io;
-                meta.irq = first.irq;
-                meta.block_devices = first.block_devices;
-            }
-            if several {
-                let stacks: std::collections::HashSet<u32> =
-                    switches.iter().map(|e| e.prev_stack).collect();
-                let cgroups: std::collections::HashSet<u64> = switches
-                    .iter()
-                    .flat_map(|e| [e.prev_cgroup, e.next_cgroup])
-                    .collect();
-                meta.stacks = batch
-                    .meta
-                    .stacks
-                    .iter()
-                    .filter(|s| stacks.contains(&s.id))
-                    .cloned()
-                    .collect();
-                meta.cgroups = batch
-                    .meta
-                    .cgroups
-                    .iter()
-                    .filter(|c| cgroups.contains(&c.id))
-                    .cloned()
-                    .collect();
-            } else {
-                meta.stacks.clone_from(&batch.meta.stacks);
-                meta.cgroups.clone_from(&batch.meta.cgroups);
-            }
-            batch_frame(&meta, switches)
-        })
-        .chain(extra_chunks(batch).skip(1).map(|extra| {
-            let meta = BatchMeta {
-                stacks: Vec::new(),
-                cgroups: Vec::new(),
-                ..extra
-            };
-            batch_frame(&meta, &[])
-        }))
-        .collect()
+    encode_batch_within(batch, MAX_FRAME_BYTES).frames
 }
 
-/// Lifecycle, block I/O and interrupt records per frame. An exec with its
-/// arguments is under 1 KiB of JSON, a block request under 200 bytes, and an
-/// interrupt sample under 300 bytes per CPU, so a frame stays a few MiB.
+/// Lifecycle, block I/O and interrupt records per frame to start from. An
+/// exec with its arguments is under 2 KiB of JSON and a block request under
+/// 200 bytes, so a frame starts at a few MiB at most; one interrupt sample
+/// covers every CPU, so samples go a few at a time.
 const LIFECYCLE_PER_FRAME: usize = 4096;
 const BLOCK_IO_PER_FRAME: usize = 16_384;
 const IRQ_SAMPLES_PER_FRAME: usize = 16;
 
-/// The batch's lifecycle, block I/O and interrupt records in bounded
-/// chunks, each with the rest of the batch's metadata (clocks, counters) and
-/// the device names its block requests use. Always at least one chunk.
-fn extra_chunks(batch: &Batch) -> impl Iterator<Item = BatchMeta> + '_ {
+/// A batch encoded for a writer with a frame size limit.
+#[derive(Debug, Default)]
+pub struct Encoded {
+    pub frames: Vec<Vec<u8>>,
+    /// Records left out because one alone encodes larger than the limit.
+    pub skipped: u64,
+}
+
+/// Part of a batch: some of its switches and some of its other records.
+#[derive(Clone, Copy)]
+struct Piece<'a> {
+    switches: &'a [SchedSwitch],
+    lifecycle: &'a [LifecycleEvent],
+    block_io: &'a [BlockIoEvent],
+    irq: &'a [IrqSample],
+}
+
+impl<'a> Piece<'a> {
+    fn extras(&self) -> usize {
+        self.lifecycle.len() + self.block_io.len() + self.irq.len()
+    }
+
+    fn records(&self) -> usize {
+        self.switches.len() + self.extras()
+    }
+
+    fn without_extras(self) -> Self {
+        Self {
+            lifecycle: &[],
+            block_io: &[],
+            irq: &[],
+            ..self
+        }
+    }
+
+    /// Two smaller pieces holding the same records, in order. Needs at
+    /// least two records.
+    fn halves(self) -> (Self, Self) {
+        if self.switches.len() >= 2 {
+            let (a, b) = self.switches.split_at(self.switches.len() / 2);
+            let first = Self {
+                switches: a,
+                ..self
+            };
+            let second = Self {
+                switches: b,
+                ..self.without_extras()
+            };
+            return (first, second);
+        }
+        if !self.switches.is_empty() {
+            let first = self.without_extras();
+            return (
+                first,
+                Self {
+                    switches: &[],
+                    ..self
+                },
+            );
+        }
+        // No switches: the first half of the other records, taken in
+        // lifecycle, block I/O, interrupt order.
+        let mut left = self.extras() / 2;
+        let mut take = |n: usize| {
+            let k = n.min(left);
+            left -= k;
+            k
+        };
+        let (l, b, i) = (
+            take(self.lifecycle.len()),
+            take(self.block_io.len()),
+            take(self.irq.len()),
+        );
+        let first = Self {
+            switches: &[],
+            lifecycle: &self.lifecycle[..l],
+            block_io: &self.block_io[..b],
+            irq: &self.irq[..i],
+        };
+        let second = Self {
+            switches: &[],
+            lifecycle: &self.lifecycle[l..],
+            block_io: &self.block_io[b..],
+            irq: &self.irq[i..],
+        };
+        (first, second)
+    }
+}
+
+/// The pieces to start from: switches in chunks, the first chunk also
+/// carrying the first share of the other records, the rest of those in
+/// pieces of their own.
+fn initial_pieces(batch: &Batch) -> Vec<Piece<'_>> {
     let m = &batch.meta;
-    let frames = [
+    let chunk =
+        |v_len: usize, per: usize, i: usize| (i * per).min(v_len)..((i + 1) * per).min(v_len);
+    let extra_pieces = [
         m.lifecycle.len().div_ceil(LIFECYCLE_PER_FRAME),
         m.block_io.len().div_ceil(BLOCK_IO_PER_FRAME),
         m.irq.len().div_ceil(IRQ_SAMPLES_PER_FRAME),
@@ -347,25 +374,103 @@ fn extra_chunks(batch: &Batch) -> impl Iterator<Item = BatchMeta> + '_ {
     .max()
     .unwrap_or(0)
     .max(1);
-    (0..frames).map(move |i| {
-        let part = |n: usize, per: usize| (i * per).min(n)..((i + 1) * per).min(n);
-        let block_io = m.block_io[part(m.block_io.len(), BLOCK_IO_PER_FRAME)].to_vec();
-        let devs: std::collections::HashSet<u32> = block_io.iter().map(|e| e.dev).collect();
-        BatchMeta {
-            lifecycle: m.lifecycle[part(m.lifecycle.len(), LIFECYCLE_PER_FRAME)].to_vec(),
-            irq: m.irq[part(m.irq.len(), IRQ_SAMPLES_PER_FRAME)].to_vec(),
-            block_devices: m
-                .block_devices
+    let extras = (0..extra_pieces).map(|i| Piece {
+        switches: &[],
+        lifecycle: &m.lifecycle[chunk(m.lifecycle.len(), LIFECYCLE_PER_FRAME, i)],
+        block_io: &m.block_io[chunk(m.block_io.len(), BLOCK_IO_PER_FRAME, i)],
+        irq: &m.irq[chunk(m.irq.len(), IRQ_SAMPLES_PER_FRAME, i)],
+    });
+    let mut switch_chunks = batch.switches.chunks(MAX_SWITCHES_PER_FRAME);
+    let mut pieces: Vec<Piece> = extras.collect();
+    pieces[0].switches = switch_chunks.next().unwrap_or(&[]);
+    // Switch chunks after the first go before the remaining extras, so
+    // frames stay in time order as far as switches go.
+    let rest: Vec<Piece> = switch_chunks
+        .map(|switches| Piece {
+            switches,
+            lifecycle: &[],
+            block_io: &[],
+            irq: &[],
+        })
+        .collect();
+    pieces.splice(1..1, rest);
+    pieces
+}
+
+/// One frame for `piece`. With `whole`, the piece is the entire batch and
+/// carries all of its names; otherwise only the stacks and cgroups its
+/// switches use and the devices its block requests use.
+fn piece_frame(batch: &Batch, piece: Piece, whole: bool) -> Vec<u8> {
+    let m = &batch.meta;
+    let (stacks, cgroups, block_devices) = if whole {
+        (m.stacks.clone(), m.cgroups.clone(), m.block_devices.clone())
+    } else {
+        let stack_ids: std::collections::HashSet<u32> =
+            piece.switches.iter().map(|e| e.prev_stack).collect();
+        let cgroup_ids: std::collections::HashSet<u64> = piece
+            .switches
+            .iter()
+            .flat_map(|e| [e.prev_cgroup, e.next_cgroup])
+            .collect();
+        let devs: std::collections::HashSet<u32> = piece.block_io.iter().map(|e| e.dev).collect();
+        (
+            m.stacks
+                .iter()
+                .filter(|s| stack_ids.contains(&s.id))
+                .cloned()
+                .collect(),
+            m.cgroups
+                .iter()
+                .filter(|c| cgroup_ids.contains(&c.id))
+                .cloned()
+                .collect(),
+            m.block_devices
                 .iter()
                 .filter(|d| devs.contains(&d.dev))
                 .cloned()
                 .collect(),
-            block_io,
-            stacks: Vec::new(),
-            cgroups: Vec::new(),
-            ..m.clone()
+        )
+    };
+    let meta = BatchMeta {
+        unix_ns: m.unix_ns,
+        mono_ns: m.mono_ns,
+        uptime_ns: m.uptime_ns,
+        runq_measured: m.runq_measured,
+        block_io_recorded: m.block_io_recorded,
+        irq_recorded: m.irq_recorded,
+        counters: m.counters,
+        lifecycle: piece.lifecycle.to_vec(),
+        block_io: piece.block_io.to_vec(),
+        irq: piece.irq.to_vec(),
+        stacks,
+        cgroups,
+        block_devices,
+    };
+    batch_frame(&meta, piece.switches)
+}
+
+/// A batch as frames of at most `limit` bytes. A piece over the limit is
+/// halved until it fits; a single record that does not fit alone is left
+/// out and counted.
+pub fn encode_batch_within(batch: &Batch, limit: usize) -> Encoded {
+    let pieces = initial_pieces(batch);
+    let whole = pieces.len() == 1;
+    let mut out = Encoded::default();
+    // Depth first, second halves pushed first, so frames stay in order.
+    let mut todo: Vec<(Piece, bool)> = pieces.into_iter().rev().map(|p| (p, whole)).collect();
+    while let Some((piece, whole)) = todo.pop() {
+        let frame = piece_frame(batch, piece, whole);
+        if frame.len() <= limit {
+            out.frames.push(frame);
+        } else if piece.records() <= 1 {
+            out.skipped += piece.records() as u64;
+        } else {
+            let (a, b) = piece.halves();
+            todo.push((b, false));
+            todo.push((a, false));
         }
-    })
+    }
+    out
 }
 
 fn batch_frame(meta: &BatchMeta, switches: &[SchedSwitch]) -> Vec<u8> {
@@ -605,20 +710,38 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
     prepare_dir_owned(dir, None)
 }
 
-/// [`prepare_dir`], also requiring the directory to belong to `owner` (the
-/// daemon's effective uid) when given, and no ancestor to be writable by
-/// others unless it is sticky (like `/tmp`): otherwise another user could
-/// swap the directory between checks and steer the journal elsewhere.
+/// [`prepare_dir`], also requiring, when `owner` (the daemon's effective
+/// uid) is given, that the directory belong to it and that every existing
+/// ancestor belong to root or to it. With or without, no ancestor may be
+/// writable by group or others unless it is sticky (like `/tmp`).
+///
+/// Segment files are opened by path, so the path itself must be one no
+/// other user can redirect: anyone who could rename an ancestor could swap
+/// the directory between these checks and the writes.
 pub fn prepare_dir_owned(dir: &Path, owner: Option<u32>) -> io::Result<()> {
     for ancestor in dir.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue; // a relative path's end
+        }
         let Ok(meta) = fs::symlink_metadata(ancestor) else {
             continue; // created below with normal permissions
         };
-        if meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0 {
+        let sticky = meta.mode() & 0o1000 != 0;
+        if meta.mode() & 0o022 != 0 && !sticky {
             return Err(io::Error::other(format!(
-                "{} is writable by everyone; refusing to keep the journal below it",
+                "{} is writable by group or others; refusing to keep the journal below it",
                 ancestor.display()
             )));
+        }
+        if let Some(owner) = owner {
+            if meta.uid() != 0 && meta.uid() != owner {
+                return Err(io::Error::other(format!(
+                    "{} belongs to uid {}, neither root nor this daemon (uid {owner}); \
+                     refusing to keep the journal below it",
+                    ancestor.display(),
+                    meta.uid()
+                )));
+            }
         }
     }
     let checked = prepare_dir_unowned(dir)?;
@@ -680,6 +803,10 @@ struct OpenSegment {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Flush {
     Written,
+    /// Written, except this many records that each encode larger than a
+    /// frame may be (an interrupt sample of a very large machine against a
+    /// small `segment_bytes`).
+    Skipped(u64),
     /// Written again after failures; carries the last error.
     Recovered(String),
     /// Not written. `first` is true when the previous flush succeeded.
@@ -754,6 +881,15 @@ impl JournalWriter {
     /// Note records the in-memory window lost before they could be copied.
     pub fn note_missed(&mut self, total: u64) {
         self.status.records_missed = total;
+    }
+
+    /// Largest frame to write: what the reader accepts, and no more than a
+    /// segment (so rotation, not deleting history, makes room for it).
+    fn frame_limit(&self) -> usize {
+        let limit = self.segment_bytes.min(self.max_bytes / 2);
+        usize::try_from(limit)
+            .unwrap_or(usize::MAX)
+            .min(MAX_FRAME_BYTES)
     }
 
     fn total_bytes(&self) -> u64 {
@@ -840,13 +976,6 @@ impl JournalWriter {
         self.ensure_ready()?;
         for frame in frames {
             let n = frame.len() as u64;
-            // A frame the reader would reject, or one that would need most
-            // of the budget, is dropped and counted rather than written:
-            // making room for it would delete the history it should join.
-            if frame.len() > MAX_FRAME_BYTES || n > self.max_bytes / 2 {
-                self.status.frames_skipped += 1;
-                continue;
-            }
             if self
                 .current
                 .as_ref()
@@ -895,8 +1024,11 @@ impl JournalWriter {
     /// and keeps the newest history instead of stopping; the newest segment
     /// is never the one deleted.
     pub fn append(&mut self, batch: &Batch) -> Flush {
-        let frames = encode_batch(batch);
-        let result = self.write_frames(&frames);
+        let encoded = encode_batch_within(batch, self.frame_limit());
+        if encoded.skipped > 0 {
+            self.status.records_skipped += encoded.skipped;
+        }
+        let result = self.write_frames(&encoded.frames);
         let outcome = match result {
             Ok(()) => {
                 // When the batch was copied: everything recorded up to then
@@ -904,9 +1036,10 @@ impl JournalWriter {
                 let copied = batch.meta.unix_ns;
                 self.status.last_flush_unix_ns =
                     Some(if copied != 0 { copied } else { unix_now_ns() });
-                self.status.records_written += batch.records();
+                self.status.records_written += batch.records() - encoded.skipped;
                 match self.status.error.take() {
                     Some(previous) => Flush::Recovered(previous),
+                    None if encoded.skipped > 0 => Flush::Skipped(encoded.skipped),
                     None => Flush::Written,
                 }
             }
@@ -1636,16 +1769,48 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_too_large_for_the_budget_is_skipped_not_made_room_for() {
+    fn a_batch_larger_than_a_segment_is_split_not_skipped() {
         let dir = tmpdir("oversized");
         let mut w = writer(&dir, 256 << 10, 64 << 10);
-        assert!(matches!(w.append(&batch(0, 10)), Flush::Written));
-        let before = w.status().bytes;
-        // About 184 KiB of switches in one frame: over half the budget.
-        assert!(matches!(w.append(&batch(100, 2_000)), Flush::Written));
-        assert_eq!(w.status().frames_skipped, 1);
-        assert_eq!(w.status().bytes, before, "nothing deleted to make room");
+        // About 184 KiB of switches: three segments' worth in one flush.
+        let big = batch(100, 2_000);
+        assert_eq!(w.append(&big), Flush::Written);
+        assert_eq!(w.status().records_skipped, 0);
+        assert_eq!(w.status().records_written, big.records());
+        assert!(w.status().bytes <= 256 << 10);
+        for (_, path, len) in list_segments(&dir).unwrap() {
+            assert!(len <= 64 << 10, "{} is {len} bytes", path.display());
+        }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_pieces_are_halved_until_they_fit() {
+        let mut b = batch(0, 300);
+        let one = b.meta.lifecycle[0].clone();
+        b.meta.lifecycle = vec![one; 40];
+        let encoded = encode_batch_within(&b, 4 << 10);
+        assert_eq!(encoded.skipped, 0);
+        assert!(encoded.frames.iter().all(|f| f.len() <= 4 << 10));
+        let mut bytes = encode_header(&header("boot-a"));
+        encoded.frames.into_iter().for_each(|f| bytes.extend(f));
+        let seg = decode_segment(&bytes).unwrap();
+        let ts: Vec<u64> = seg
+            .batches
+            .iter()
+            .flat_map(|b| b.switches.iter().map(|e| e.ts_ns))
+            .collect();
+        assert_eq!(ts, (0..300).collect::<Vec<_>>(), "every switch, in order");
+        let lifecycle: usize = seg.batches.iter().map(|b| b.meta.lifecycle.len()).sum();
+        assert_eq!(lifecycle, 40);
+    }
+
+    #[test]
+    fn a_record_too_large_for_any_frame_is_counted_not_reported_written() {
+        let b = batch(0, 10);
+        let encoded = encode_batch_within(&b, 64);
+        assert!(encoded.frames.is_empty());
+        assert_eq!(encoded.skipped, b.records());
     }
 
     #[test]
@@ -1663,6 +1828,13 @@ mod tests {
         assert!(prepare_dir_owned(&open.join("journal"), None).is_err());
         fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o1777)).unwrap();
         prepare_dir_owned(&open.join("journal"), Some(mine)).unwrap();
+        // Group-writable is as bad as world-writable.
+        fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o775)).unwrap();
+        assert!(prepare_dir_owned(&open.join("journal"), Some(mine)).is_err());
+        // An ancestor of another user (neither root nor the daemon).
+        fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let err = prepare_dir_owned(&open.join("journal"), Some(mine.wrapping_add(1))).unwrap_err();
+        assert!(err.to_string().contains("neither root nor"), "{err}");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&open);
     }

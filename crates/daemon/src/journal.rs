@@ -75,6 +75,15 @@ fn run(runtime: SharedRuntime, cfg: JournalConfig, header: SegmentHeader) {
         if batch.records() > 0 {
             match writer.append(&batch) {
                 Flush::Written => {}
+                Flush::Skipped(n) => {
+                    // Rare and the same every time once it happens: log the first.
+                    if writer.status().records_skipped == n {
+                        eprintln!(
+                            "blackboxd: journal left out {n} record(s) larger than \
+                             journal.segment_bytes; raise it to keep them"
+                        );
+                    }
+                }
                 Flush::Recovered(previous) => {
                     eprintln!("blackboxd: journal writes recovered (was failing: {previous})")
                 }

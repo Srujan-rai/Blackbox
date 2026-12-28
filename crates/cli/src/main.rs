@@ -375,10 +375,10 @@ fn print_journal(info: &StatusInfo) {
     if let Some(err) = &j.error {
         println!("  FAILING         {err}");
     }
-    if j.frames_skipped > 0 {
+    if j.records_skipped > 0 {
         println!(
-            "  skipped frames  {} too large to keep (their records are not on disk)",
-            j.frames_skipped
+            "  skipped records {} larger than a segment (not on disk; raise segment_bytes)",
+            j.records_skipped
         );
     }
     if j.flushes_failed > 0 {
