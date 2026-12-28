@@ -202,13 +202,8 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends busybox-static cpio qemu-system-x86
-          # GitHub's documented way to let the runner user open /dev/kvm.
-          if [[ -e /dev/kvm ]]; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-              | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-            sudo udevadm control --reload-rules
-            sudo udevadm trigger --name-match=kvm
-          fi
+          # Same as the CI kernel job: let the runner user open /dev/kvm.
+          if [[ -e /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
           # kernel-vm.sh falls back to TCG and labels its results.
           if [[ -w /dev/kvm ]]; then echo "KVM available"; else echo "::warning::no usable /dev/kvm, results come from TCG"; fi
 
