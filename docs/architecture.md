@@ -191,6 +191,14 @@ directly, the way `runqlat` does:
   difference into the record's `runq_ns` (0 = unmeasured, saturated at
   `u32::MAX`, about 4.29 s). `sched_process_exit` deletes the exiting pid's
   entry so a recycled pid cannot inherit it.
+- `RUNQ` is a common-LRU hash of 32,768 entries plus 256 per possible CPU
+  (at most 1,024 CPUs), sized by the daemon at load time. Each CPU keeps
+  free nodes it took from the shared list in private batches of up to 128,
+  and when the shared list runs short the kernel evicts the least recently
+  used entry: the task that has waited longest. Without the per-CPU part
+  the map evicts live stamps well before it is full (see
+  [validation](validation.md#run-queue-map-capacity)). A lost stamp reads
+  as an unmeasured wait (0), never a wrong one.
 
 Userspace then splits a blocked gap: the task slept until `start - runq_ns`,
 then was runnable until `start`. A wait longer than the gap (cross-CPU clock

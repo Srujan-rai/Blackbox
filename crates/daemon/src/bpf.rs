@@ -9,6 +9,33 @@ use blackbox_core::config::MAX_FILTER_PIDS;
 use blackbox_core::tracefs;
 use std::path::Path;
 
+/// `RUNQ_ENTRIES` in the BPF object: the run-queue stamps it must hold at
+/// once, one per task that is waiting for a CPU.
+const RUNQ_BASE: u32 = 1 << 15;
+/// Extra `RUNQ` entries per possible CPU.
+///
+/// `RUNQ` is a common-LRU hash. Each CPU takes free nodes from the shared
+/// list in batches of up to 128 (`LOCAL_FREE_TARGET` in
+/// kernel/bpf/bpf_lru_list.c) and keeps them on its own free list, out of
+/// reach of the others. When the shared list runs short the kernel evicts
+/// the least recently used entry, which is the task that has waited
+/// longest, so the map starts evicting live stamps well before it is full.
+/// On a 4-CPU guest a 2,048-entry map measured every wait with 1,500
+/// queued tasks and lost 63% of them with 1,900. Two batches per CPU
+/// keeps `RUNQ_BASE` usable however many CPUs there are.
+const RUNQ_PER_CPU: u32 = 256;
+/// Bounds the extra memory on hosts that report thousands of possible CPUs:
+/// about 64 bytes per entry, so at most about 19 MiB in all.
+const RUNQ_MAX_CPUS: u32 = 1024;
+
+/// `RUNQ`'s size for a host with `possible_cpus` CPUs.
+fn runq_entries(possible_cpus: usize) -> u32 {
+    let cpus = u32::try_from(possible_cpus)
+        .unwrap_or(u32::MAX)
+        .clamp(1, RUNQ_MAX_CPUS);
+    RUNQ_BASE + cpus * RUNQ_PER_CPU
+}
+
 /// Everything the collector needs from a loaded object.
 pub struct Loaded {
     /// Owns the program links: dropping it detaches the tracepoints.
@@ -147,8 +174,12 @@ pub(crate) fn load_scoped(
         block_io,
         irq,
     } = sources;
-    let mut ebpf =
-        aya::Ebpf::load_file(bpf_obj).with_context(|| format!("loading {}", bpf_obj.display()))?;
+    // An object without `RUNQ` ignores the size.
+    let cpus = aya::util::nr_cpus().unwrap_or(1);
+    let mut ebpf = aya::EbpfLoader::new()
+        .map_max_entries("RUNQ", runq_entries(cpus))
+        .load_file(bpf_obj)
+        .with_context(|| format!("loading {}", bpf_obj.display()))?;
     // The aya-log reader is optional and must not fail the load. Our BPF
     // program does not use aya-log, so its `AYA_LOGS` map is absent and init
     // returns MapNotFound every time — treating that as an error would make
@@ -538,6 +569,15 @@ fn explain_failure(err: &anyhow::Error, object: &Path, blockers: &[String]) -> S
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn runq_grows_with_the_cpus_that_can_strand_free_entries() {
+        assert_eq!(runq_entries(0), RUNQ_BASE + RUNQ_PER_CPU);
+        assert_eq!(runq_entries(4), RUNQ_BASE + 1024);
+        assert_eq!(runq_entries(256), RUNQ_BASE + 65_536);
+        assert_eq!(runq_entries(8192), runq_entries(1024));
+        assert_eq!(runq_entries(usize::MAX), 294_912);
+    }
 
     fn err_with_io(kind: std::io::ErrorKind) -> anyhow::Error {
         anyhow::Error::from(std::io::Error::from(kind))

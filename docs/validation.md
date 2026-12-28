@@ -221,6 +221,29 @@ would be off by hundreds of milliseconds. The fixed 2 or 3 ms in each
 allowance leaves room for a virtual CPU that a loaded host stalls in the
 middle of one switch, which can delay that switch by milliseconds.
 
+### Run-queue map capacity
+
+`RUNQ` holds one stamp per task waiting for a CPU. It is a common-LRU
+hash, and CPUs keep free nodes in private batches (up to 128 each, from
+`kernel/bpf/bpf_lru_list.c`), so it evicts before it is full, and what it
+evicts is the oldest stamp: the task that has waited longest. The daemon
+therefore sizes it at load time to 32,768 entries plus 256 per possible
+CPU.
+
+Measured on December 28, 2026 on a 7.0 guest (TCG, 4 vCPUs) with an
+object whose map was cut to 2,048 entries, so the effect shows at a size
+the guest can fill. Busy threads ran for 6 seconds; a wait counts as lost
+when a switch-in after a runnable switch-out carries no `runq_ns`:
+
+| Busy threads | `RUNQ` entries | Runnable waits | Lost |
+|---:|---:|---:|---:|
+| 1,500 | 2,048 | 40,015 | 0 |
+| 1,900 | 2,048 | 40,054 | 25,192 (63%) |
+| 1,900 | 2,048 + 4 × 256 | 40,206 | 0 |
+
+With the full-size map, 1,500 busy threads and 1,500 threads woken
+together by one broadcast lost no waits either.
+
 ## Independent measurements
 
 Timing checks run separately on KVM. Use a native `perf` binary with
