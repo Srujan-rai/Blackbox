@@ -827,17 +827,21 @@ pub(crate) fn kv(out: &mut String, k: &str, v: &str) {
 }
 
 /// Human-readable duration, switching unit so the number stays short.
+///
+/// Each unit starts where the one below would round up to it, so 999.96 ms
+/// prints as `1.00s` rather than `1000.0ms`. The thresholds are integers so
+/// the choice is exact at the boundaries.
 pub fn fmt_dur(ns: u64) -> String {
     let s = ns as f64 / 1e9;
-    if s >= 100.0 {
+    if ns >= 99_950_000_000 {
         format!("{s:.0}s")
-    } else if s >= 10.0 {
+    } else if ns >= 9_995_000_000 {
         format!("{s:.1}s")
-    } else if s >= 1.0 {
+    } else if ns >= 999_950_000 {
         format!("{s:.2}s")
-    } else if s >= 0.001 {
+    } else if ns >= 999_500 {
         format!("{:.1}ms", s * 1e3)
-    } else if s >= 0.000_001 {
+    } else if ns >= 1_000 {
         format!("{:.0}us", s * 1e6)
     } else if ns > 0 {
         // Sub-microsecond intervals are real and show up in scheduler data.
@@ -1375,6 +1379,23 @@ pub(crate) mod tests {
         assert_eq!(fmt_dur(2_500_000_000), "2.50s");
         assert_eq!(fmt_dur(45_000_000_000), "45.0s");
         assert_eq!(fmt_dur(250_000_000_000), "250s");
+    }
+
+    #[test]
+    fn rounding_up_to_a_unit_boundary_moves_to_the_next_unit() {
+        // Each value rounds up to the next unit's first number at the
+        // current precision, and prints in that unit instead.
+        assert_eq!(fmt_dur(999_960_000), "1.00s");
+        assert_eq!(fmt_dur(999_600), "1.0ms");
+        assert_eq!(fmt_dur(9_996_000_000), "10.0s");
+        assert_eq!(fmt_dur(99_960_000_000), "100s");
+        // Just below each boundary keeps the smaller unit.
+        assert_eq!(fmt_dur(999_940_000), "999.9ms");
+        assert_eq!(fmt_dur(999_400), "999us");
+        assert_eq!(fmt_dur(9_994_000_000), "9.99s");
+        assert_eq!(fmt_dur(99_940_000_000), "99.9s");
+        assert_eq!(fmt_dur(999), "999ns");
+        assert_eq!(fmt_dur(1_000), "1us");
     }
 
     #[test]
