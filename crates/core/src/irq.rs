@@ -91,6 +91,8 @@ pub fn sample(ts_ns: u64, interval_ns: u64, before: &[Counters], now: &[Counters
 pub struct IrqRing {
     samples: VecDeque<IrqSample>,
     max_duration_ns: u64,
+    /// Records ever pushed: a cursor for incremental readers (the journal).
+    pushed: u64,
 }
 
 impl IrqRing {
@@ -98,12 +100,14 @@ impl IrqRing {
         Self {
             samples: VecDeque::new(),
             max_duration_ns: max_seconds.saturating_mul(1_000_000_000),
+            pushed: 0,
         }
     }
 
     pub fn push(&mut self, sample: IrqSample) {
         self.evict_before(sample.ts_ns.saturating_sub(self.max_duration_ns));
         self.samples.push_back(sample);
+        self.pushed += 1;
     }
 
     pub fn evict_before(&mut self, cutoff_ns: u64) {
@@ -122,6 +126,22 @@ impl IrqRing {
 
     pub fn iter(&self) -> impl Iterator<Item = &IrqSample> {
         self.samples.iter()
+    }
+
+    /// Records pushed over the ring's lifetime. Never reset, so it serves as
+    /// a cursor for a reader that copies only what is new (the journal).
+    pub fn pushed(&self) -> u64 {
+        self.pushed
+    }
+
+    /// Records pushed after `cursor` (an earlier [`Self::pushed`]) that are
+    /// still retained, in arrival order, and how many of the new ones were
+    /// already evicted before this read.
+    pub fn since(&self, cursor: u64) -> (impl Iterator<Item = &IrqSample>, u64) {
+        let new = self.pushed.saturating_sub(cursor);
+        let kept = new.min(self.samples.len() as u64) as usize;
+        let start = self.samples.len() - kept;
+        (self.samples.range(start..), new - kept as u64)
     }
 }
 

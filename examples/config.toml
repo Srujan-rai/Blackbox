@@ -102,3 +102,20 @@ timestamped_names = true
 # open to every local user. Set false on a single-user box to let any local
 # user trigger dumps or stop the daemon (the pre-v0.2.3 behaviour).
 restrict_mutations = true
+
+[journal]
+# Also keep the history window on disk, so the last window survives a daemon
+# crash, kill -9 or reboot; rebuild a dump from it with `blackbox recover`.
+# Off by default: it writes every recorded event to disk (92 bytes per switch).
+# A failing journal (full disk, unwritable dir) never stops recording.
+enabled = false
+# Created 0700; refused if it is a symlink or writable by group or others.
+# Segment files are 0600: they hold every process name on the host.
+dir = "/var/lib/blackbox/journal"
+# Disk budget for all segments; the oldest is deleted to stay under it.
+max_bytes = 268435456
+# Size of one segment file. max_bytes must be at least twice this.
+segment_bytes = 16777216
+# How often new records are appended and fdatasynced (100..=60000). A crash
+# loses at most this much of the newest history.
+flush_interval_ms = 1000

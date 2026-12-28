@@ -644,7 +644,7 @@ pub fn run_triggers(runtime: SharedRuntime) {
 ///
 /// Sliced rather than one sleep because a configured poll interval can be as
 /// long as 10s, and shutdown should not inherit that latency.
-fn sleep_until_stop(total: Duration) {
+pub(crate) fn sleep_until_stop(total: Duration) {
     let deadline = Instant::now() + total;
     while !stop_requested() {
         let now = Instant::now();

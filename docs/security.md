@@ -80,6 +80,23 @@ from `[bpf].cmdlines`; then it is `0600` too. Writes use a fresh `O_EXCL`
 temporary file followed by a rename or hard link, so a symlink planted in a
 shared directory such as `/tmp` is replaced, never followed.
 
+## Journal at rest
+
+The optional journal (`[journal]`, off by default) holds the same data as a
+dump: every process name on the host, and with `[bpf].cmdlines` exec
+arguments. It is kept as long as the disk budget allows, not just for the
+window, so treat it like the dump directory.
+
+- The daemon creates the directory mode `0700` and refuses one that is a
+  symlink or writable by group or others. Segment files are `0600`.
+- Segments are created with `O_CREAT | O_EXCL`, which fails rather than
+  follows a symlink planted at the name. The journal only ever deletes
+  regular files named `segment-<16 digits>.bbj` in its own directory, and
+  never follows a symlink; recovery skips symlinks too.
+- Kernel stacks are symbolised before they are written: no raw kernel
+  addresses reach the disk.
+- `blackbox recover` writes its dump `0600`.
+
 ## Honest output
 
 Dumps carry their own completeness counters (evictions and kernel drops), so a

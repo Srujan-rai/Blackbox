@@ -30,6 +30,8 @@ pub struct HistoryRing {
     max_events: usize,
     max_duration_ns: u64,
     evicted: u64,
+    /// Records ever pushed: a cursor for incremental readers (the journal).
+    pushed: u64,
 }
 
 impl HistoryRing {
@@ -39,6 +41,7 @@ impl HistoryRing {
             max_events: max_events.max(1),
             max_duration_ns: max_seconds.saturating_mul(1_000_000_000),
             evicted: 0,
+            pushed: 0,
         }
     }
 
@@ -50,6 +53,7 @@ impl HistoryRing {
         }
         self.evict_before(ev.ts_ns.saturating_sub(self.max_duration_ns));
         self.events.push_back(ev);
+        self.pushed += 1;
     }
 
     /// Advance the window even when this stream goes quiet.
@@ -95,6 +99,22 @@ impl HistoryRing {
 
     pub fn iter(&self) -> impl Iterator<Item = &SchedSwitch> {
         self.events.iter()
+    }
+
+    /// Records pushed over the ring's lifetime. Never reset, so it serves as
+    /// a cursor for a reader that copies only what is new (the journal).
+    pub fn pushed(&self) -> u64 {
+        self.pushed
+    }
+
+    /// Records pushed after `cursor` (an earlier [`Self::pushed`]) that are
+    /// still retained, in arrival order, and how many of the new ones were
+    /// already evicted before this read.
+    pub fn since(&self, cursor: u64) -> (impl Iterator<Item = &SchedSwitch>, u64) {
+        let new = self.pushed.saturating_sub(cursor);
+        let kept = new.min(self.events.len() as u64) as usize;
+        let start = self.events.len() - kept;
+        (self.events.range(start..), new - kept as u64)
     }
 
     /// Chronological snapshot, oldest first.
@@ -210,6 +230,28 @@ mod tests {
         h.clear();
         assert!(h.is_empty());
         assert_eq!(h.evicted(), 3);
+    }
+
+    #[test]
+    fn since_returns_only_new_records_and_counts_the_ones_already_gone() {
+        let mut h = HistoryRing::new(4, 1_000);
+        assert_eq!(h.since(0).0.count(), 0);
+        h.push(ev(1));
+        h.push(ev(2));
+        let cursor = h.pushed();
+        let (new, missed) = h.since(0);
+        assert_eq!(new.map(|e| e.ts_ns).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(missed, 0);
+        for ts in 3..9 {
+            h.push(ev(ts));
+        }
+        // Six pushed since the cursor, but the ring keeps four.
+        let (new, missed) = h.since(cursor);
+        assert_eq!(new.map(|e| e.ts_ns).collect::<Vec<_>>(), vec![5, 6, 7, 8]);
+        assert_eq!(missed, 2);
+        assert_eq!(h.since(h.pushed()).0.count(), 0);
+        h.clear();
+        assert_eq!(h.since(cursor).1, 6);
     }
 
     #[test]

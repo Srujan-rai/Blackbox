@@ -40,22 +40,27 @@ def perf_counters(stack):
     return counters
 
 
+def wait_ready(daemon):
+    for _ in range(300):
+        assert daemon.poll() is None, "daemon exited"
+        if Path("/run/blackbox/blackboxd.sock").exists():
+            status = cli("status")
+            if "starting up" not in status:
+                break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("daemon startup timed out")
+    print(status)
+    assert "bpf collection    attached" in status
+    assert "runq latency    measured" in status
+    return status
+
+
 @contextmanager
 def recording(*args):
     with subprocess.Popen(["blackboxd", *args]) as daemon:
         try:
-            for _ in range(300):
-                assert daemon.poll() is None, "daemon exited"
-                if Path("/run/blackbox/blackboxd.sock").exists():
-                    status = cli("status")
-                    if "starting up" not in status:
-                        break
-                time.sleep(0.1)
-            else:
-                raise RuntimeError("daemon startup timed out")
-            print(status)
-            assert "bpf collection    attached" in status
-            assert "runq latency    measured" in status
+            status = wait_ready(daemon)
             yield status
             cli("stop")
             assert daemon.wait(timeout=5) == 0
@@ -396,8 +401,115 @@ def irq_time():
     print(f"Interrupt time passed: {len(samples)} samples, softirq {soft} ns, hardirq {hard} ns")
 
 
+def journal():
+    # SIGKILL leaves the last window on disk, and `blackbox recover` rebuilds
+    # it from the files alone, with no daemon (as after a reboot).
+    jdir = Path("/tmp/journal")
+    config = Path("/tmp/journal.toml")
+    config.write_text("[bpf]\nstacks = true\ncmdlines = true\n"
+                      f'[journal]\nenabled = true\ndir = "{jdir}"\nflush_interval_ms = 200\n')
+    with subprocess.Popen(["blackboxd", "--config", config]) as daemon:
+        try:
+            status = wait_ready(daemon)
+            assert f"journal           {jdir}" in status, status
+            children = []
+            for i in range(3):
+                with subprocess.Popen(["/bin/busybox", "echo", "journal-marker", str(i)],
+                                      stdout=subprocess.DEVNULL) as child:
+                    assert child.wait(timeout=5) == 0
+                children.append(child.pid)
+            # Wait until records from after the children are on disk. The
+            # first flush with stacks parses /proc/kallsyms, slow under TCG.
+            done = time.time_ns()
+            for _ in range(300):
+                status = cli("status")
+                flushed = [int(l.split("unix ")[1].rstrip("ns")) for l in status.splitlines()
+                           if l.strip().startswith("on disk up to")]
+                if flushed and flushed[0] > done + 300_000_000:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("the journal never flushed:\n" + status)
+            print(status.split("journal  ")[1])
+            assert "FAILING" not in status, status
+            daemon.kill()
+            assert daemon.wait(timeout=5) == -9
+        finally:
+            if daemon.poll() is None:
+                daemon.kill()
+    # The killed daemon left its socket and PID file behind.
+    Path("/run/blackbox/blackboxd.sock").unlink(missing_ok=True)
+    Path("/run/blackbox/blackboxd.pid").unlink(missing_ok=True)
+    assert jdir.stat().st_mode & 0o777 == 0o700
+    segments = sorted(jdir.iterdir())
+    assert segments and all(p.stat().st_mode & 0o777 == 0o600 for p in segments), segments
+    out = "/tmp/recovered.json"
+    print(cli("recover", "--dir", str(jdir), "-o", out))
+    assert Path(out).stat().st_mode & 0o777 == 0o600
+    dump = json.loads(Path(out).read_text())
+    assert dump["trigger"]["reason"] == "recovered"
+    assert dump["events"] and dump["lifecycle"]
+    assert dump["stacks_recorded"] and dump["stacks"]
+    assert dump["host"]["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    for pid in children:
+        execs = [e for e in dump["lifecycle"] if e["pid"] == pid and e["kind"] == "exec"]
+        assert execs and "journal-marker" in execs[0].get("argv", []), (pid, execs)
+        assert any(e["next_pid"] == pid for e in dump["events"]), pid
+    report = cli("report", out)
+    assert "recovered" in report, report
+    assert json.loads(cli("report", out, "--perfetto"))["traceEvents"]
+    print(cli("recover", "--dir", str(jdir), "--list"))
+
+    # A disk smaller than the budget fills up: the journal reports it, keeps
+    # the newest history in what fits, and recording never stops.
+    small = Path("/tmp/small")
+    small.mkdir()
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=1m,mode=0700", "tmpfs", str(small)],
+                   check=True)
+    try:
+        sdir = small / "journal"
+        config.write_text(f'[journal]\nenabled = true\ndir = "{sdir}"\nmax_bytes = 4194304\n'
+                          "segment_bytes = 262144\nflush_interval_ms = 200\n")
+        with recording("--config", config):
+            spin = "i=0; while [ $i -lt 200 ]; do /bin/busybox true; i=$((i+1)); done"
+            failed = False
+            for _ in range(60):
+                subprocess.run(["/bin/busybox", "sh", "-c", spin], check=True, timeout=30)
+                status = cli("status")
+                if "failed flushes" in status:
+                    failed = True
+                    break
+            print(status.split("journal  ")[1])
+            assert failed, "the journal never hit the full disk"
+            assert "bpf collection    attached" in status
+            used = sum(p.stat().st_size for p in sdir.iterdir())
+            assert used <= 1 << 20, used
+            # Space is reclaimed from the oldest segments and writes resume.
+            for _ in range(20):
+                subprocess.run(["/bin/busybox", "sh", "-c", spin], check=True, timeout=30)
+                if "FAILING" not in cli("status"):
+                    break
+            else:
+                raise AssertionError("journal writes never resumed:\n" + cli("status"))
+            # With the budget lowered to what fits, rotation makes room in
+            # time: more load causes no more failures.
+            def failures():
+                line = [l for l in cli("status").splitlines() if "failed flushes" in l]
+                return int(line[0].split()[2])
+            before = failures()
+            for _ in range(3):
+                subprocess.run(["/bin/busybox", "sh", "-c", spin], check=True, timeout=30)
+            assert failures() == before, (before, cli("status"))
+        print(cli("recover", "--dir", str(sdir), "-o", "/tmp/small.json"))
+        assert json.loads(Path("/tmp/small.json").read_text())["events"]
+    finally:
+        subprocess.run(["umount", str(small)], check=False)
+    print("Journal passed:", len(dump["events"]), "switches recovered after SIGKILL")
+
+
 smoke()
 if mode == "smoke":
+    journal()
     irq_time()
     block_io()
     stacks()

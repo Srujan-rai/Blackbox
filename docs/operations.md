@@ -110,6 +110,37 @@ for each process that ran.
 Open the Perfetto file by dragging it onto <https://ui.perfetto.dev/>.
 Lifecycle events appear there as instant markers on each process's track.
 
+## Recovering after a crash
+
+With `[journal].enabled = true` ([configuration](configuration.md#journal))
+the window is also on disk, at most `flush_interval_ms` behind. When the
+daemon died (crash, `kill -9`, OOM killer) or the machine rebooted before a
+dump was written, rebuild one from the journal. No daemon is needed, and a
+restarted daemon does not get in the way: it starts a new segment.
+
+```sh
+sudo blackbox recover --list                     # segments, boots, runs, damage
+sudo blackbox recover -o /root/incident.json     # newest boot, configured window
+blackbox report /root/incident.json
+```
+
+- The directory comes from `[journal].dir` in `--config` (default
+  `/etc/blackbox/config.toml`), or `--dir`.
+- Recovery takes the newest boot, then segments back to the first one
+  recorded with a different scope (filters, `cgroups`, `stacks`), so a
+  restarted daemon with the same config continues the same window. Choose
+  another boot with `--boot ID` or one daemon run with `--run ID` (both shown
+  by `--list`). Monotonic timestamps restart at boot, so two boots are never
+  mixed in one dump.
+- By default the dump holds the last `max_seconds` before the newest record,
+  like a live dump; `--all` keeps everything on disk for that boot.
+- The dump's trigger is `recovered`, and its wall-clock dates come from the
+  journal, not from the clock of the machine you recover on.
+- A write cut short by the crash (torn tail) and frames that fail their
+  CRC are skipped and counted; everything else is kept.
+- Output is written atomically, mode `0600`. Without `-o` it goes to
+  `blackbox-recovered-<ms>.json` in the current directory.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
@@ -125,6 +156,8 @@ Lifecycle events appear there as instant markers on each process's track.
 | `dump` or `stop` answers `permission denied` | Expected since v0.2.3: mutating requests are gated to the daemon's owner and root via `SO_PEERCRED` (`status` stays open). Rerun with `sudo`, or set `[ipc].restrict_mutations = false` in the config on a single-user box. |
 
 | `blackbox stop` says the daemon is still listening | A worker is stuck joining; the daemon's own deadline is the poll timeout. Check `/var/log/blackbox/blackboxd.log`, then signal the pid from the PID file (`sudo kill $(cat /run/blackbox/blackboxd.pid)`). |
+| `status` shows the journal `FAILING` | The journal directory is unwritable or the disk is full. Recording continues in memory, the journal retries every flush, and on a full disk it deletes its oldest segment and lowers its budget to what fitted. Free space or fix the directory; the line clears on the next successful flush. |
+| `status` shows `records missed` | Records left the in-memory window before a flush copied them. Lower `flush_interval_ms` or raise `max_events`. |
 | `blackbox stop` fails because the daemon is unreachable | The daemon is already down (confirmed by `blackbox status`), or only reachable on a socket path this CLI cannot see. It is not running — no cleanup is needed. |
 
 ## Shutdown

@@ -150,6 +150,8 @@ pub struct BlockIoRing {
     max_events: usize,
     max_duration_ns: u64,
     evicted: u64,
+    /// Records ever pushed: a cursor for incremental readers (the journal).
+    pushed: u64,
 }
 
 impl BlockIoRing {
@@ -159,6 +161,7 @@ impl BlockIoRing {
             max_events: max_events.max(1),
             max_duration_ns: max_seconds.saturating_mul(1_000_000_000),
             evicted: 0,
+            pushed: 0,
         }
     }
 
@@ -169,6 +172,7 @@ impl BlockIoRing {
         }
         self.evict_before(ev.ts_ns.saturating_sub(self.max_duration_ns));
         self.events.push_back(ev);
+        self.pushed += 1;
     }
 
     pub fn evict_before(&mut self, cutoff_ns: u64) {
@@ -192,6 +196,22 @@ impl BlockIoRing {
 
     pub fn iter(&self) -> impl Iterator<Item = &BlockIoEvent> {
         self.events.iter()
+    }
+
+    /// Records pushed over the ring's lifetime. Never reset, so it serves as
+    /// a cursor for a reader that copies only what is new (the journal).
+    pub fn pushed(&self) -> u64 {
+        self.pushed
+    }
+
+    /// Records pushed after `cursor` (an earlier [`Self::pushed`]) that are
+    /// still retained, in arrival order, and how many of the new ones were
+    /// already evicted before this read.
+    pub fn since(&self, cursor: u64) -> (impl Iterator<Item = &BlockIoEvent>, u64) {
+        let new = self.pushed.saturating_sub(cursor);
+        let kept = new.min(self.events.len() as u64) as usize;
+        let start = self.events.len() - kept;
+        (self.events.range(start..), new - kept as u64)
     }
 }
 

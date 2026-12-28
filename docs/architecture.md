@@ -51,7 +51,8 @@ There is no on-disk history, and a crash loses the window.
 ## Threads
 
 `blackboxd` runs three long-lived threads sharing one `Runtime` behind a
-`std::sync::Mutex`, plus one short-lived thread per control connection.
+`std::sync::Mutex`, a fourth with `[journal]` enabled, and one short-lived
+thread per control connection.
 
 1. **IPC thread** (main) — accepts connections and hands each to its own
    thread, which reads one line-delimited JSON request, sends one response
@@ -77,6 +78,11 @@ There is no on-disk history, and a crash loses the window.
    `LatencyMonitor` sample each poll; the collector fills that sample as it
    pushes events, so the history is never rescanned.
 
+4. **Journal thread** (optional, `[journal]`) — every `flush_interval_ms`
+   copies only the records added since its last flush out of the runtime,
+   then names stacks, cgroups and devices, encodes, appends and
+   `fdatasync`s with the lock released. See [The journal](#the-journal).
+
 The collector reuses its batch buffers. Status and capture expire both
 streams against the monotonic clock, including during quiet periods. A dump
 copies the retained data under the runtime lock, then sorts it and streams
@@ -96,6 +102,43 @@ The daemon prefers to keep serving over dying:
   (`bpf_attached: false` plus a reason). Manual dumps and trigger dumps
   (PSI/OOM) still work, and a daemon quietly collecting nothing is exactly the
   failure the status field exists to make impossible to miss.
+
+## The journal
+
+The window lives in memory, so without help it dies with the daemon. The
+optional journal appends it to disk in small increments; `blackbox recover`
+rebuilds a dump from the files alone (`blackbox_core::journal`).
+
+**Lock discipline.** Every ring keeps a lifetime `pushed` counter. Under the
+lock the journal thread copies only the records pushed since its cursor
+(`Runtime::journal_delta`), plus the raw frames of the stacks they
+reference, and releases it. Symbolising, cgroup and device names, encoding,
+the write and `fdatasync` all happen unlocked, on its own thread, so a slow
+disk can delay the journal but never the collector. Records that left the
+ring before a flush could copy them are counted as `records missed`.
+
+**Format.** A directory of `segment-<seq>.bbj` files, seq only growing. Each
+starts with a magic and a header frame (format version, boot ID, host, run
+ID, window, recording scope), then one or more batch frames per flush. A
+frame is `"BBJF" | len u32 | crc32 u32 | kind u8 | payload`, little-endian;
+a batch payload is a JSON block (lifecycle, block I/O, interrupt samples,
+symbolised stacks with frame-local IDs, cgroup paths, device names,
+counters, both clocks) followed by fixed 92-byte switch records. Batches
+over 32768 switches are split across frames.
+
+**Crash safety.** A crash can only leave a torn final frame, which fails its
+length or CRC check and is ignored. A corrupt frame elsewhere is skipped by
+scanning for the next frame magic. Segments rotate at `segment_bytes`; the
+oldest are deleted before a write would exceed `max_bytes`. On ENOSPC the
+open segment is abandoned, the oldest deleted, and the budget lowered to
+what fitted, so the journal shrinks to the disk instead of failing every
+flush. No failure reaches the collector.
+
+**Recovery.** Monotonic time restarts at boot, so recovery picks one boot
+(newest by default), then segments back to the first one recorded with a
+different scope, and rebuilds the dump the way `Capture::into_dump` does:
+sorted streams, the configured window ending at the newest record, stack IDs
+renumbered by content, and the clock offset from the last batch.
 
 ## On-CPU interval reconstruction
 

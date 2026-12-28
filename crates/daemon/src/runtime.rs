@@ -4,7 +4,9 @@ use blackbox_core::dump::KernelStack;
 use blackbox_core::dump::{Dump, DumpEvent, HostSnapshot, OverheadInfo, TriggerInfo};
 use blackbox_core::event::SchedSwitch;
 use blackbox_core::history::HistoryRing;
+use blackbox_core::ipc::JournalStatus;
 use blackbox_core::irq::{IrqRing, IrqSample};
+use blackbox_core::journal::{Counters, SegmentHeader};
 use blackbox_core::latency::{LatencyFired, LatencyMonitor};
 use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRing};
 use blackbox_core::oom::{OomFired, OomMonitor};
@@ -62,6 +64,42 @@ pub struct Runtime {
     /// Event time of the last stack-table compaction, so a table whose live
     /// stacks alone fill it is not rescanned on every new stack.
     stacks_compacted_ns: Option<u64>,
+    /// Last report from the journal thread, when `[journal]` is enabled.
+    journal: Option<JournalStatus>,
+}
+
+/// How far the journal thread has read each stream, as ring push counts.
+#[derive(Debug, Default, Clone)]
+pub struct JournalCursor {
+    events: u64,
+    lifecycle: u64,
+    block_io: u64,
+    irq: u64,
+    /// Records that left a ring before the journal copied them, per stream.
+    missed: Counters,
+}
+
+impl JournalCursor {
+    pub fn missed_total(&self) -> u64 {
+        self.missed.events_missed + self.missed.lifecycle_missed + self.missed.block_io_missed
+    }
+}
+
+/// The records added since the journal's last read, copied under the lock.
+/// Stacks are still raw addresses: naming them happens outside the lock.
+#[derive(Debug, Default)]
+pub struct JournalDelta {
+    pub switches: Vec<SchedSwitch>,
+    pub lifecycle: Vec<LifecycleEvent>,
+    pub block_io: Vec<BlockIoEvent>,
+    pub irq: Vec<IrqSample>,
+    pub stacks: Vec<(u32, Box<[u64]>)>,
+    pub counters: Counters,
+    pub unix_ns: u64,
+    pub mono_ns: u64,
+    pub runq_measured: bool,
+    pub block_io_recorded: bool,
+    pub irq_recorded: bool,
 }
 
 /// Everything a dump needs, copied out of the runtime under its lock.
@@ -277,7 +315,85 @@ impl Runtime {
             irq_active: false,
             stacks: StackTable::default(),
             stacks_compacted_ns: None,
+            journal: None,
         }
+    }
+
+    /// Copy out what was recorded since `cursor` and advance it. A plain
+    /// copy of the newest records, meant to run under the lock; encoding,
+    /// symbol lookup and the disk write happen after it is released.
+    pub fn journal_delta(&self, cursor: &mut JournalCursor) -> JournalDelta {
+        let unix_ns = unix_now_ns();
+        let mono_ns = monotonic_now();
+        let (new, missed) = self.history.since(cursor.events);
+        let switches: Vec<SchedSwitch> = new.copied().collect();
+        cursor.events = self.history.pushed();
+        cursor.missed.events_missed += missed;
+        let (new, missed) = self.lifecycle.since(cursor.lifecycle);
+        let lifecycle: Vec<LifecycleEvent> = new.cloned().collect();
+        cursor.lifecycle = self.lifecycle.pushed();
+        cursor.missed.lifecycle_missed += missed;
+        let (new, missed) = self.block_io.since(cursor.block_io);
+        let block_io: Vec<BlockIoEvent> = new.copied().collect();
+        cursor.block_io = self.block_io.pushed();
+        cursor.missed.block_io_missed += missed;
+        let (new, _) = self.irq.since(cursor.irq);
+        let irq: Vec<IrqSample> = new.cloned().collect();
+        cursor.irq = self.irq.pushed();
+
+        let stacks = if self.stacks.is_empty() {
+            Vec::new()
+        } else {
+            let used: std::collections::BTreeSet<u32> = switches
+                .iter()
+                .map(|e| e.prev_stack)
+                .filter(|&id| id != 0)
+                .collect();
+            used.into_iter()
+                .filter_map(|id| Some((id, self.stacks.get(id)?.into())))
+                .collect()
+        };
+        JournalDelta {
+            switches,
+            lifecycle,
+            block_io,
+            irq,
+            stacks,
+            counters: Counters {
+                kernel_drops: self.kernel_drops,
+                lifecycle_kernel_drops: self.lifecycle_kernel_drops,
+                block_io_kernel_drops: self.block_io_kernel_drops,
+                ..cursor.missed
+            },
+            unix_ns,
+            mono_ns,
+            runq_measured: self.runq_measured,
+            block_io_recorded: self.block_io_active,
+            irq_recorded: self.irq_active,
+        }
+    }
+
+    /// The template for every journal segment header of this run.
+    pub fn journal_header(&self, run_id: String) -> SegmentHeader {
+        SegmentHeader {
+            run_id,
+            host: self.host_snapshot.clone(),
+            max_duration_ns: self.history.max_duration_ns(),
+            filter_pids: self.config.bpf.filter_pids.clone(),
+            filter_tgids: self.config.bpf.filter_tgids.clone(),
+            filter_cgroups: self.config.bpf.filter_cgroups.clone(),
+            cgroups_recorded: self.config.bpf.records_cgroups(),
+            stacks_recorded: self.config.bpf.stacks,
+            ..Default::default()
+        }
+    }
+
+    pub fn set_journal_status(&mut self, status: JournalStatus) {
+        self.journal = Some(status);
+    }
+
+    pub fn journal_status(&self) -> Option<&JournalStatus> {
+        self.journal.as_ref()
     }
 
     pub fn observe_psi(&mut self, snapshot: &PsiSnapshot) -> Vec<TriggerFired> {
@@ -811,6 +927,75 @@ mod tests {
         };
         let history = HistoryRing::new(100, 30);
         Runtime::new(history, PressureMonitor::new(vec![]), config)
+    }
+
+    #[test]
+    fn journal_deltas_copy_each_record_once_and_recover_like_a_dump() {
+        use blackbox_core::journal::{recover, Batch, BatchMeta, JournalWriter, RecoverOptions};
+        use blackbox_core::lifecycle::{LifecycleEvent, LifecycleKind};
+        let dir = scratch("journal");
+        let mut rt = runtime_in(&dir, None);
+        let mut cursor = JournalCursor::default();
+        let journal_dir = dir.join("journal");
+        let mut writer = JournalWriter::new(
+            journal_dir.clone(),
+            1 << 20,
+            64 << 10,
+            rt.journal_header("1-1".into()),
+        );
+        let mut flush = |rt: &Runtime, cursor: &mut JournalCursor| {
+            let d = rt.journal_delta(cursor);
+            let n = d.switches.len();
+            writer.append(&Batch {
+                meta: BatchMeta {
+                    unix_ns: d.unix_ns,
+                    mono_ns: d.mono_ns,
+                    counters: d.counters,
+                    lifecycle: d.lifecycle,
+                    ..Default::default()
+                },
+                switches: d.switches,
+            });
+            n
+        };
+        for i in 0..30u64 {
+            rt.record_switch(SchedSwitch::new(1_000 + i, 0, 5, 6, 1, b"a", b"b"));
+        }
+        rt.lifecycle_mut().push(LifecycleEvent {
+            tgid: 0,
+            ts_ns: 1_010,
+            kind: LifecycleKind::Exit,
+            pid: 5,
+            peer_pid: 0,
+            value: 120,
+            comm: "a".into(),
+            name: String::new(),
+            argv: blackbox_core::lifecycle::Argv::default(),
+            argv_truncated: false,
+        });
+        assert_eq!(flush(&rt, &mut cursor), 30);
+        assert_eq!(flush(&rt, &mut cursor), 0);
+        for i in 30..50u64 {
+            rt.record_switch(SchedSwitch::new(1_000 + i, 1, 6, 5, 0x100, b"b", b"a"));
+        }
+        assert_eq!(flush(&rt, &mut cursor), 20);
+
+        let live = rt.build_dump("manual", None);
+        let recovered = recover(&journal_dir, &RecoverOptions::default())
+            .unwrap()
+            .dump;
+        assert_eq!(recovered.events, live.events);
+        assert_eq!(recovered.lifecycle, live.lifecycle);
+        assert_eq!(
+            recovered.window.start_monotonic_ns,
+            live.window.start_monotonic_ns
+        );
+        assert_eq!(
+            recovered.window.end_monotonic_ns,
+            live.window.end_monotonic_ns
+        );
+        assert_eq!(recovered.host.boot_id, live.host.boot_id);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

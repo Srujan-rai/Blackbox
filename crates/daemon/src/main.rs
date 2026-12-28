@@ -359,6 +359,7 @@ fn handle_client(
                             missing: rt.missing_cgroups().to_vec(),
                         })
                     }),
+                    journal: rt.journal_status().cloned().map(Box::new),
                 }
                 .into(),
             )
@@ -694,6 +695,9 @@ fn main() -> anyhow::Result<()> {
     workers.push(spawn_worker("trigger-poller", move || {
         run_triggers(runtime_for_psi)
     })?);
+    if let Some(journal) = blackboxd::journal::spawn(&runtime)? {
+        workers.push(journal);
+    }
 
     // PID file, best-effort: writing it needs a writable /run, which a
     // non-root run does not have. Ignoring the failure keeps the daemon
