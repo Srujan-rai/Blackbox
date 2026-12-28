@@ -1,9 +1,28 @@
 # Dump format
 
 Machine-wide and thread-filtered recordings use JSON schema 3. Process
-filters use schema 4. The reader accepts versions 1 through 4. All dumps
-are self-describing, so a trace from last week is still interpretable without
-the machine it came from.
+filters use schema 4, cgroup filters schema 5. The reader accepts versions 1
+through 5. All dumps are self-describing, so a trace from last week is still
+interpretable without the machine it came from.
+
+## Stability
+
+From 1.0 the format is stable for every 1.x release:
+
+- Every field documented on this page keeps its name, type and meaning.
+  None is removed or renamed within 1.x.
+- New fields may appear, always optional: absent means the feature was off
+  or the recorder predates it, and a reader that ignores them still gets
+  correct totals. Readers should ignore fields they do not know.
+- A change to what an existing field means needs a new `schema_version`,
+  written only by recordings that use it (as schemas 4 and 5 are only
+  written for process and cgroup scope), so older readers refuse what they
+  would misread instead of misreading it.
+- Every 1.x reader loads every dump an earlier release wrote, back to
+  schema 1.
+
+The test `crates/cli/tests/frozen.rs` holds the full list of field paths
+(`crates/cli/tests/fixtures/dump-keys.txt`) and fails when one disappears.
 
 | Field | Contents |
 |---|---|

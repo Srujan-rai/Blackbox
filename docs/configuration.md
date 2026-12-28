@@ -64,6 +64,17 @@ timestamped_names = true
 # interval_ms = 15000          # 1000..=300000
 ```
 
+## Stability
+
+From 1.0 every key documented here is stable for all 1.x releases: none is
+removed or renamed, and its default and meaning stay the same. New keys may
+be added, always optional with a default that keeps earlier behaviour, so a
+1.x config keeps working on every later 1.x daemon.
+
+Unknown keys are still rejected, so a config that uses a key added in a later
+release fails on an older daemon with an error naming the key, rather than
+being silently ignored. The full list of keys is held by
+`crates/cli/tests/frozen.rs` (`crates/cli/tests/fixtures/config-keys.txt`).
 ## Triggers
 
 `consecutive` must be at least 1. A trigger needs N samples at or above its threshold
