@@ -12,20 +12,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox_core::event::{SchedSwitch, RUNQ_UNKNOWN};
-use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRecord};
+use blackbox_core::lifecycle::LifecycleEvent;
 use blackbox_core::oom;
 use blackbox_core::psi;
 use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags};
 use std::os::fd::AsFd;
 
-use crate::bpf::{describe_failure, load_and_attach, Loaded};
+use crate::bpf::{describe_failure, load_scoped, set_cgroup_filter, CgroupMode, Loaded};
 use crate::runtime::{persist, Runtime};
 
 /// What the IPC thread and both workers share.
 ///
 /// A plain std mutex: every critical section here is short (a batch push, a
-/// status read, a dump write) and std's is dependency-free, which matters
+/// status read, a window copy) and std's is dependency-free, which matters
 /// more than fairness for three threads.
 pub type SharedRuntime = Arc<Mutex<Runtime>>;
 
@@ -70,10 +70,14 @@ pub fn dump_now(
     requested: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
     let (capture, dump_cfg) = {
-        let rt = lock_runtime(runtime);
+        let mut rt = lock_runtime(runtime);
+        rt.expire_history();
         (rt.capture(reason, detail), rt.config().dump.clone())
     };
-    let dump = capture.into_dump();
+    let mut dump = capture.into_dump();
+    if dump.cgroups_recorded {
+        dump.cgroups = crate::cgroupfs::names(&dump.cgroup_ids());
+    }
     let path = persist(&dump_cfg, &dump, requested)?;
     lock_runtime(runtime).note_trigger(&dump);
     Ok(path)
@@ -96,9 +100,25 @@ const IDLE_POLL_MS: u16 = 250;
 /// the whole history window every half second.
 ///
 /// 10 ms caps it at about 100 wakeups/s. The 8 MiB `EVENTS` buffer holds
-/// about 116k records (64 bytes plus an 8-byte header), so it would take over
-/// 11M switches/s to fill it in that time.
+/// about 116k basic or 87k process records including 8-byte headers.
+/// It takes over 10M switches/s to fill it in that time.
 const COALESCE: Duration = Duration::from_millis(10);
+
+/// How often `[bpf].filter_cgroups` paths are resolved again. A restarted
+/// service is recorded again at most this long after its new cgroup appears.
+const CGROUP_REFRESH: Duration = Duration::from_millis(500);
+
+/// Record which configured cgroup paths do not exist, for `status`. Only
+/// takes the lock when the answer changed.
+fn note_missing_cgroups(runtime: &SharedRuntime, missing: &[String]) {
+    let mut rt = lock_runtime(runtime);
+    if rt.missing_cgroups() != missing {
+        if !missing.is_empty() {
+            eprintln!("blackboxd: selected cgroups not present (yet): {missing:?}");
+        }
+        rt.set_missing_cgroups(missing.to_vec());
+    }
+}
 
 /// Events decoded before the runtime lock is taken to push them. Bounds how
 /// long the collector can spend outside the lock (and how much it can hold)
@@ -114,14 +134,36 @@ const MAX_BATCH: usize = 4096;
 pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     // The pid filter is fixed for the lifetime of the daemon; take it from the
     // config once so the load sees a stable picture.
-    let filter_pids = lock_runtime(&runtime).config().bpf.filter_pids.clone();
+    let cfg = lock_runtime(&runtime).config().bpf.clone();
+    let filter_pids = &cfg.filter_pids;
+    // Process scope and cgroup recording share the raw-tracepoint records.
+    // Thread groups are kept only when a process filter asked for them: a
+    // machine-wide trace with them would claim a scope it was not given.
+    let scoped = !cfg.filter_tgids.is_empty();
+    let cgroups = cfg.records_cgroups();
+    let process = scoped || cgroups;
+    // Paths are resolved again while running: restarting a service removes
+    // its cgroup and creates a new one with a new ID.
+    let mut cgroup_ids = Vec::new();
+    let mode = if cfg.filter_cgroups.is_empty() {
+        if cgroups {
+            CgroupMode::Record
+        } else {
+            CgroupMode::Off
+        }
+    } else {
+        let (ids, missing) = crate::cgroupfs::resolve(&cfg.filter_cgroups);
+        note_missing_cgroups(&runtime, &missing);
+        cgroup_ids = ids.clone();
+        CgroupMode::Filter(ids)
+    };
     let Loaded {
-        ebpf: _ebpf,
+        mut ebpf,
         events: mut ringbuf,
         mut lifecycle,
         drops,
         runq,
-    } = match load_and_attach(&object, &filter_pids) {
+    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids, mode, cfg.cmdlines) {
         Ok(loaded) => loaded,
         Err(err) => {
             let reason = describe_failure(&err, &object);
@@ -156,7 +198,34 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         );
     }
     let mut last_drop_read = Instant::now();
-    if filter_pids.is_empty() {
+    let mut last_cgroup_check = Instant::now();
+    let mut cgroup_generation = 1;
+    if !cfg.filter_cgroups.is_empty() {
+        eprintln!(
+            "blackboxd: recording only cgroups {:?} and below",
+            cfg.filter_cgroups
+        );
+    } else if cgroups {
+        eprintln!("blackboxd: recording each task's cgroup at every switch");
+    }
+    if cgroups && !crate::cgroupfs::v2_mounted() {
+        eprintln!(
+            "blackboxd: no cgroup2 mount found; every task will be reported in the \
+             root cgroup and paths cannot be resolved"
+        );
+    }
+    if scoped {
+        eprintln!(
+            "blackboxd: collecting all threads of processes {:?} via {}",
+            cfg.filter_tgids,
+            object.display()
+        );
+    } else if process {
+        eprintln!(
+            "blackboxd: collecting sched_switch events via {} (process hooks)",
+            object.display()
+        );
+    } else if filter_pids.is_empty() {
         eprintln!(
             "blackboxd: collecting sched_switch events via {}",
             object.display()
@@ -170,7 +239,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         );
     }
 
-    // `_ebpf` is bound (not the bare `_` pattern, which would drop it
+    // `ebpf` is bound (not the bare `_` pattern, which would drop it
     // immediately): it owns the programs' links, so it must live until this
     // function returns. Dropping it at the end of the scope is what detaches
     // the tracepoints — shutdown = detach.
@@ -181,6 +250,8 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
 
     // Set when a drain stopped at its batch cap with records possibly left.
     let mut backlog = false;
+    let mut batch = Vec::with_capacity(MAX_BATCH);
+    let mut lifecycle_batch: Vec<LifecycleEvent> = Vec::with_capacity(64);
 
     while !stop_requested() {
         // At the top of the loop, so no `continue` below can skip it. Skipped
@@ -199,13 +270,24 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
                 PollFd::new(ringbuf.as_fd(), PollFlags::POLLIN),
                 PollFd::new(lifecycle.as_fd(), PollFlags::POLLIN),
             ];
-            poll(&mut fds, IDLE_POLL_MS)
+            poll(&mut fds, IDLE_POLL_MS).and_then(|n| {
+                let failed = PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL;
+                if fds
+                    .iter()
+                    .any(|fd| fd.revents().is_some_and(|flags| flags.intersects(failed)))
+                {
+                    return Err(Errno::EIO);
+                }
+                Ok(n)
+            })
         };
         match ready {
             // A signal interrupted poll; the loop head re-checks the flag.
             Err(Errno::EINTR) => continue,
             Err(err) => {
-                eprintln!("blackboxd: ring buffer poll failed: {err}; stopping collection");
+                let reason = format!("ring buffer poll failed: {err}");
+                eprintln!("blackboxd: {reason}; stopping collection");
+                lock_runtime(&runtime).set_bpf_status(false, Some(reason));
                 break;
             }
             // Ready or timed out — try draining either way; an empty ring
@@ -216,10 +298,25 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         // Decode into a local batch first, then lock once to push it. The
         // lock is never held while reading a ring buffer, and never once
         // per event.
-        let mut batch = Vec::with_capacity(1024);
-        while batch.len() < MAX_BATCH {
+        // Count discarded records toward the cap too. A stale object must
+        // never keep us inside a drain indefinitely.
+        let mut switches_read = 0;
+        for _ in 0..MAX_BATCH {
             let Some(item) = ringbuf.next() else { break };
-            match SchedSwitch::from_bytes(&item) {
+            switches_read += 1;
+            let switch = if process {
+                SchedSwitch::from_process_bytes(&item).map(|e| {
+                    let e = if scoped { e } else { e.with_tgids(0, 0) };
+                    if cgroups {
+                        e
+                    } else {
+                        e.with_cgroups(0, 0)
+                    }
+                })
+            } else {
+                SchedSwitch::from_bytes(&item)
+            };
+            match switch {
                 // Without run-queue tracking those 4 bytes are undefined
                 // padding from an older object, not a measurement.
                 Some(event) if !runq => batch.push(event.with_runq(RUNQ_UNKNOWN)),
@@ -240,12 +337,20 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             }
         }
 
-        // Lifecycle events are much rarer, so a smaller batch cap is plenty.
-        let mut lifecycle_batch: Vec<LifecycleEvent> = Vec::with_capacity(64);
-        while lifecycle_batch.len() < MAX_BATCH {
+        // Drain lifecycle events independently with the same work limit.
+        let mut lifecycle_read = 0;
+        for _ in 0..MAX_BATCH {
             let Some(item) = lifecycle.next() else { break };
-            match LifecycleRecord::from_bytes(&item).and_then(|r| LifecycleEvent::from_record(&r)) {
-                Some(event) => lifecycle_batch.push(event),
+            lifecycle_read += 1;
+            match blackbox_core::lifecycle::decode_lifecycle(&item) {
+                Some(mut event) => {
+                    // Older objects used these bytes as padding, and only a
+                    // process filter gives the group meaning.
+                    if !scoped {
+                        event.tgid = 0;
+                    }
+                    lifecycle_batch.push(event);
+                }
                 None => {
                     malformed_lifecycle += 1;
                     if malformed_lifecycle == 1 {
@@ -259,7 +364,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             }
         }
 
-        backlog = batch.len() >= MAX_BATCH || lifecycle_batch.len() >= MAX_BATCH;
+        backlog = switches_read == MAX_BATCH || lifecycle_read == MAX_BATCH;
 
         if let Some(drops) = drops.as_ref() {
             if last_drop_read.elapsed() >= DROP_REFRESH {
@@ -269,16 +374,33 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             }
         }
 
+        if !cfg.filter_cgroups.is_empty() && last_cgroup_check.elapsed() >= CGROUP_REFRESH {
+            last_cgroup_check = Instant::now();
+            let (ids, missing) = crate::cgroupfs::resolve(&cfg.filter_cgroups);
+            if ids != cgroup_ids {
+                cgroup_generation += 1;
+                match set_cgroup_filter(&mut ebpf, &cgroup_ids, &ids, cgroup_generation) {
+                    Ok(()) => {
+                        eprintln!("blackboxd: selected cgroup IDs are now {ids:?}");
+                        cgroup_ids = ids;
+                    }
+                    // Kept as is; the next check tries again.
+                    Err(err) => eprintln!("blackboxd: cannot update the cgroup filter: {err:#}"),
+                }
+            }
+            note_missing_cgroups(&runtime, &missing);
+        }
+
         if batch.is_empty() && lifecycle_batch.is_empty() {
             continue;
         }
         collected += batch.len() as u64;
         lifecycle_collected += lifecycle_batch.len() as u64;
         let mut rt = lock_runtime(&runtime);
-        for event in batch {
+        for event in batch.drain(..) {
             rt.record_switch(event);
         }
-        for event in lifecycle_batch {
+        for event in lifecycle_batch.drain(..) {
             rt.lifecycle_mut().push(event);
         }
     }

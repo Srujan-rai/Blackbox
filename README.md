@@ -11,7 +11,7 @@ is already on disk.
 [![Release](https://img.shields.io/github/v/release/Srujan-rai/Blackbox?sort=semver)](https://github.com/Srujan-rai/Blackbox/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Linux 5.15+](https://img.shields.io/badge/linux-5.15%2B-informational)
-![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)
+![Rust 1.87+](https://img.shields.io/badge/rust-1.87%2B-orange)
 
 [Website](https://srujan-rai.github.io/Blackbox/) ·
 [Quick start](#quick-start) ·
@@ -63,14 +63,22 @@ longest scheduler delays
 ## Highlights
 
 - **Always recording.** A bounded window of the last *N* seconds of
-  `sched_switch` and fork/exec/exit events, with memory capped at 64 B per
-  event.
+  `sched_switch` and fork/exec/exit events.
+- **Follow an entire process.** Set [`filter_tgids`](docs/configuration.md#process-filter)
+  to capture existing and future threads of a process. Reports show CPU
+  totals by process and Perfetto groups worker tracks by process ID.
+- **Which service or container.** Set [`cgroups = true`](docs/configuration.md#cgroup-attribution)
+  and the report ranks CPU time and run-queue waits by cgroup v2 path, or
+  record only some services with `filter_cgroups`, restarts included.
+- **Command lines, if you want them.** `cmdlines = true` keeps each exec's
+  arguments (opt-in, since arguments can hold secrets).
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with
   hysteresis (no dump storms), an OOM-kill trigger, an optional run-queue
   latency trigger, or `blackbox dump` on demand.
 - **Answers the real question.** Separates *scheduler latency* (runnable but
   waiting for a CPU) from *blocked time* (sleeping or waiting on I/O), and
-  ranks who was eating the CPU.
+  ranks who was eating the CPU. The blocked-time table breaks out waits
+  that began in uninterruptible sleep (D state).
 - **True run-queue latency.** Measures wakeup and preemption to switch-in in
   the kernel, `runqlat` style, and reports p50/p90/p99/max plus the tasks
   that waited longest.
@@ -109,7 +117,7 @@ sudo install -m644 examples/config.toml /etc/blackbox/config.toml
 <details>
 <summary><b>Build from source</b></summary>
 
-You need stable Rust, plus nightly with `rust-src` and a static
+You need stable Rust 1.87 or newer for the daemon, plus nightly with `rust-src` and a static
 [`bpf-linker`](https://github.com/aya-rs/bpf-linker) for the BPF crate.
 
 ```sh
@@ -154,7 +162,7 @@ conservative sandbox (`NoNewPrivileges`, `ProtectSystem`, `ProtectHome`).
 | Command | What it does |
 |---|---|
 | `blackbox start [--config PATH] [--foreground]` | Start the daemon (detached by default) |
-| `blackbox status` | Health, collection state, window counters, kernel drops, last trigger |
+| `blackbox status` | Health, collection state, switch history in seconds, kernel drops, last trigger |
 | `blackbox dump [-o FILE]` | Write a trace now, to the dump directory or `FILE` |
 | `blackbox report FILE [--perfetto] [--top N] [--per-cpu]` | Text report, or Perfetto JSON |
 | `blackbox stop` | Shut down cleanly: workers joined, socket and PID file removed |
@@ -168,7 +176,7 @@ Defaults work out of the box. The settings you are most likely to touch:
 
 ```toml
 [history]
-max_events  = 250000    # window size; ~16 MB. Raise it on busy hosts
+max_events  = 250000    # window size; ~18 MB for switches. Raise it on busy hosts
 max_seconds = 30
 
 [pressure]
@@ -178,7 +186,9 @@ memory = { enabled = true, threshold_pct = 20.0, consecutive = 4 }
 keep_last = 10          # retention
 
 [bpf]
-# filter_pids = [1234]  # trace only these pids to cut overhead
+# filter_pids = [1234]   # individual thread IDs
+# filter_tgids = [1234]  # alternatively, all threads in this process
+# cgroups = true          # rank CPU and waits by service or container
 ```
 
 See [docs/configuration.md](docs/configuration.md) for every option.
@@ -213,7 +223,7 @@ Two decisions shape everything else:
    continuously. The honest consequence: history exists only while
    `blackboxd` is running.
 2. **All the hard logic is plain, testable Rust.** The BPF side only stamps a
-   CPU id, times run-queue waits and copies fixed 64-byte records. Interval reconstruction, latency
+   CPU id, times run-queue waits and copies fixed-size records. Interval reconstruction, latency
    classification, PSI hysteresis and reporting live in `blackbox-core`,
    which runs without privileges.
 
@@ -236,7 +246,7 @@ switch rate, not CPU load.
 | Compute-bound workload | +0.2% (noise) |
 | Nothing but context switches (worst case) | +20%, about 0.2 µs per switch; daemon 2.2% of one core |
 | Light desktop use (~10k switches/s) | daemon 0.5% of one core |
-| Memory | ~55 MB RSS with BPF attached; history capped at `max_events x 64 B` |
+| Memory | Switch history holds up to `max_events x 88 B` of records plus queue overhead |
 
 Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md).
 
@@ -262,6 +272,8 @@ Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md)
 | [Operations](docs/operations.md) | Running it for real, troubleshooting |
 | [Security](docs/security.md) | Privileges, what is recorded, socket access, dumps at rest |
 | [Overhead](docs/overhead.md) | Benchmark method and results |
+| [Validation](docs/validation.md) | Kernel matrix, historical traces and comparisons with runqlat and perf |
+| [Roadmap to 1.0](docs/roadmap-1.0.md) | Milestones, validation goals and compatibility commitments |
 | [BPF build notes](crates/bpf/BUILD_NOTES.md) | Why the BPF build flags are what they are |
 
 ## Development
@@ -283,7 +295,10 @@ crates/bpf      the tracepoint programs (own toolchain, outside the workspace)
 crates/bench    dependency-free workload for the benchmark
 ```
 
-CI runs fmt, clippy, tests and a BPF build on every push and pull request.
+CI runs formatting, Clippy, the test suite and an unprivileged daemon
+test on pull requests and pushes to `main`. It also boots four Linux
+kernels and checks live BPF collection. See [validation](docs/validation.md)
+to reproduce the checks locally.
 Tagged releases publish binaries, the BPF object and checksums.
 
 ## License

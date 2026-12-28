@@ -13,7 +13,7 @@ pub enum Request {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
-    Status(StatusInfo),
+    Status(Box<StatusInfo>),
     Dump(DumpResult),
     Stop(StopResult),
     Error(String),
@@ -25,6 +25,9 @@ pub struct StatusInfo {
     pub pid: Option<u32>,
     pub uptime_secs: Option<u64>,
     pub events_recorded: u64,
+    /// Approximate time covered by the retained scheduler switches.
+    #[serde(default)]
+    pub switch_span_ns: Option<u64>,
     pub events_evicted: u64,
     pub events_dropped_kernel: u64,
     /// Lifecycle records the kernel ring buffer could not queue.
@@ -54,10 +57,32 @@ pub struct StatusInfo {
     /// older daemon that does not have the field.
     #[serde(default)]
     pub filter_pids: Vec<u32>,
+    /// Whole processes selected by thread group ID.
+    #[serde(default, skip_serializing_if = "<[u32]>::is_empty")]
+    pub filter_tgids: Box<[u32]>,
     /// Whether run-queue latency (wakeup to switch-in) is being measured.
     /// False with an older BPF object. `#[serde(default)]` for older daemons.
     #[serde(default)]
     pub runq_measured: bool,
+    /// Whether each switch records both tasks' cgroups (`[bpf].cgroups`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cgroups: bool,
+    /// Whether exec events carry their arguments (`[bpf].cmdlines`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cmdlines: bool,
+    /// `[bpf].filter_cgroups`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_scope: Option<Box<CgroupScope>>,
+}
+
+/// The cgroup filter as the daemon sees it now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CgroupScope {
+    /// The configured paths.
+    pub paths: Vec<String>,
+    /// Those that do not exist right now; recorded once created.
+    #[serde(default)]
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,28 +119,37 @@ mod tests {
         let text = serde_json::to_string(&req).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), req);
 
-        let resp = Response::Status(StatusInfo {
-            running: true,
-            pid: Some(42),
-            uptime_secs: Some(7),
-            events_recorded: 10,
-            events_evicted: 3,
-            events_dropped_kernel: 1,
-            lifecycle_dropped_kernel: 2,
-            last_trigger_reason: Some("manual".into()),
-            last_trigger_time: Some(123),
-            socket: "/run/blackbox/blackboxd.sock".into(),
-            dump_dir: "/var/lib/blackbox/dumps".into(),
-            config_path: "/etc/blackbox/config.toml".into(),
-            bpf_attached: true,
-            bpf_error: None,
-            filter_pids: vec![42, 43],
-            runq_measured: false,
-        });
+        let resp = Response::Status(
+            StatusInfo {
+                running: true,
+                pid: Some(42),
+                uptime_secs: Some(7),
+                events_recorded: 10,
+                switch_span_ns: Some(250_000_000),
+                events_evicted: 3,
+                events_dropped_kernel: 1,
+                lifecycle_dropped_kernel: 2,
+                last_trigger_reason: Some("manual".into()),
+                last_trigger_time: Some(123),
+                socket: "/run/blackbox/blackboxd.sock".into(),
+                dump_dir: "/var/lib/blackbox/dumps".into(),
+                config_path: "/etc/blackbox/config.toml".into(),
+                bpf_attached: true,
+                bpf_error: None,
+                filter_pids: vec![42, 43],
+                filter_tgids: Box::default(),
+                runq_measured: false,
+                cgroups: false,
+                cmdlines: false,
+                cgroup_scope: None,
+            }
+            .into(),
+        );
         let text = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<Response>(&text).unwrap() {
             Response::Status(s) => {
                 assert_eq!(s.pid, Some(42));
+                assert_eq!(s.switch_span_ns, Some(250_000_000));
                 assert_eq!(s.events_dropped_kernel, 1);
                 assert_eq!(s.last_trigger_reason.as_deref(), Some("manual"));
                 assert!(s.bpf_attached);
@@ -128,11 +162,14 @@ mod tests {
 
     #[test]
     fn degraded_status_round_trips_with_its_reason() {
-        let resp = Response::Status(StatusInfo {
-            bpf_attached: false,
-            bpf_error: Some("no blackbox-bpf.o found".into()),
-            ..StatusInfo::default()
-        });
+        let resp = Response::Status(
+            StatusInfo {
+                bpf_attached: false,
+                bpf_error: Some("no blackbox-bpf.o found".into()),
+                ..StatusInfo::default()
+            }
+            .into(),
+        );
         let text = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<Response>(&text).unwrap() {
             Response::Status(s) => {
@@ -147,10 +184,13 @@ mod tests {
     fn status_json_from_an_older_daemon_without_bpf_fields_still_parses() {
         // A new CLI talking to a pre-collection daemon must not fail on the
         // missing keys; it should read as "not attached, no reason given".
-        let mut value = serde_json::to_value(Response::Status(StatusInfo {
-            running: true,
-            ..StatusInfo::default()
-        }))
+        let mut value = serde_json::to_value(Response::Status(
+            StatusInfo {
+                running: true,
+                ..StatusInfo::default()
+            }
+            .into(),
+        ))
         .unwrap();
         let obj = value
             .get_mut("Status")
@@ -159,9 +199,11 @@ mod tests {
             .expect("object");
         obj.remove("bpf_attached");
         obj.remove("bpf_error");
+        obj.remove("switch_span_ns");
         match serde_json::from_value::<Response>(value).unwrap() {
             Response::Status(s) => {
                 assert!(s.running);
+                assert_eq!(s.switch_span_ns, None);
                 assert!(!s.bpf_attached);
                 assert_eq!(s.bpf_error, None);
             }

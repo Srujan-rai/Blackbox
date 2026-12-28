@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use aya::{
     maps::{Array, MapData, PerCpuArray, RingBuf},
-    programs::TracePoint,
+    programs::{RawTracePoint, TracePoint},
     Ebpf,
 };
 use aya_log::EbpfLogger;
@@ -62,6 +62,56 @@ pub fn read_drops(drops: &PerCpuArray<MapData, u64>) -> (u64, u64) {
 /// long as they want events (the collector thread holds it for its whole
 /// lifetime, which makes shutdown = detach).
 pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
+    load_scoped(bpf_obj, filter_pids, &[], CgroupMode::Off, false)
+}
+
+/// How the process hooks treat cgroups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CgroupMode {
+    Off,
+    Record,
+    /// Record, and keep only tasks in these cgroup IDs or their descendants.
+    Filter(Vec<u64>),
+}
+
+impl CgroupMode {
+    fn layout_mode(&self) -> u32 {
+        match self {
+            CgroupMode::Off => 0,
+            CgroupMode::Record => 1,
+            CgroupMode::Filter(_) => 2,
+        }
+    }
+}
+
+/// Replace the selected cgroup IDs, then bump the generation so every
+/// cached decision is made again. Used when a selected path is recreated.
+pub fn set_cgroup_filter(ebpf: &mut Ebpf, old: &[u64], new: &[u64], generation: u64) -> Result<()> {
+    let mut map: aya::maps::HashMap<_, u64, u8> = ebpf
+        .map_mut("CGROUP_FILTER")
+        .context("missing CGROUP_FILTER")?
+        .try_into()?;
+    for id in new {
+        map.insert(id, 1, 0)?;
+    }
+    for id in old.iter().filter(|id| !new.contains(id)) {
+        // Already gone is fine: the goal is that it is not selected.
+        let _ = map.remove(id);
+    }
+    let gen = ebpf.map_mut("CGROUP_GEN").context("missing CGROUP_GEN")?;
+    Array::<_, u64>::try_from(gen)?.set(0, generation, 0)?;
+    Ok(())
+}
+
+/// Like [`load_and_attach`], for process scope and cgroup recording. Either
+/// uses the raw-tracepoint programs, which see both tasks' `task_struct`.
+pub(crate) fn load_scoped(
+    bpf_obj: &Path,
+    filter_pids: &[u32],
+    filter_tgids: &[u32],
+    cgroups: CgroupMode,
+    cmdlines: bool,
+) -> Result<Loaded> {
     let mut ebpf =
         aya::Ebpf::load_file(bpf_obj).with_context(|| format!("loading {}", bpf_obj.display()))?;
     // The aya-log reader is optional and must not fail the load. Our BPF
@@ -81,14 +131,54 @@ pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
     // with an empty FILTER map (slot 0 == 0) emits every event. The window
     // between attach and map-write would otherwise let a handful of unfiltered
     // records into the trace.
-    configure_filter(&mut ebpf, filter_pids)?;
-    configure_fork_layout(&mut ebpf);
     let has_runq_map = ebpf.map("RUNQ").is_some();
-    if has_runq_map {
-        configure_wakeup_layout(&mut ebpf);
+    let process = !filter_tgids.is_empty() || cgroups != CgroupMode::Off;
+    if process {
+        // Never silently broaden a requested scope with an older object.
+        let mode = ebpf
+            .map_mut("GROUP_MODE")
+            .context("filter_tgids requires a newer BPF object")?;
+        // The lifecycle hooks filter by cgroup in mode 2, by TGID otherwise.
+        let group_mode = if matches!(cgroups, CgroupMode::Filter(_)) {
+            2
+        } else {
+            1
+        };
+        Array::<_, u32>::try_from(mode)?.set(0, group_mode, 0)?;
+        let layout = crate::task_layout::TaskLayout::load(cgroups.layout_mode())?;
+        let map = ebpf.map_mut("TASK_LAYOUT").context("missing TASK_LAYOUT")?;
+        Array::<_, [u32; 5]>::try_from(map)?.set(0, layout.offsets, 0)?;
+        if let Some(offsets) = layout.cgroups {
+            // An object without the map would record no cgroups at all.
+            let map = ebpf
+                .map_mut("CGROUP_LAYOUT")
+                .context("bpf.cgroups requires a newer BPF object")?;
+            Array::<_, [u32; 6]>::try_from(map)
+                .context("bpf.cgroups requires a newer BPF object")?
+                .set(0, offsets, 0)?;
+        }
+        if let CgroupMode::Filter(ids) = &cgroups {
+            set_cgroup_filter(&mut ebpf, &[], ids, 1)?;
+        }
+        configure_filter(&mut ebpf, filter_tgids)?;
+        let switches = raw_program(&mut ebpf, layout.switch_program)?;
+        switches.attach("sched_switch")?;
+    } else {
+        configure_filter(&mut ebpf, filter_pids)?;
+        if has_runq_map {
+            configure_wakeup_layout(&mut ebpf);
+        }
+        attach_required(&mut ebpf, "sched_switch", "sched", "sched_switch")?;
     }
-
-    attach_required(&mut ebpf, "sched_switch", "sched", "sched_switch")?;
+    configure_fork_layout(&mut ebpf);
+    if cmdlines {
+        // Set before the exec hook attaches, like every other layout.
+        let layout = crate::task_layout::cmdline_layout()?;
+        let map = ebpf
+            .map_mut("CMDLINE_LAYOUT")
+            .context("bpf.cmdlines requires a newer BPF object")?;
+        Array::<_, [u32; 4]>::try_from(map)?.set(0, layout, 0)?;
+    }
     for event in [
         "sched_process_fork",
         "sched_process_exec",
@@ -101,16 +191,25 @@ pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
     // Run-queue latency needs both wakeup paths: without sched_wakeup_new a
     // freshly forked task's first wait would go unmeasured, and with only
     // part of the picture the numbers would look complete without being so.
-    let runq = has_runq_map
-        && ["sched_wakeup", "sched_wakeup_new"].iter().all(|event| {
-            match attach_required(&mut ebpf, event, "sched", event) {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("blackboxd: {event} not available, run-queue latency off: {err:#}");
-                    false
+    let runq = if process {
+        let wake = raw_program(&mut ebpf, "group_wakeup")?;
+        wake.attach("sched_wakeup")?;
+        wake.attach("sched_wakeup_new")?;
+        true
+    } else {
+        has_runq_map
+            && ["sched_wakeup", "sched_wakeup_new"].iter().all(|event| {
+                match attach_required(&mut ebpf, event, "sched", event) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        eprintln!(
+                            "blackboxd: {event} not available, run-queue latency off: {err:#}"
+                        );
+                        false
+                    }
                 }
-            }
-        });
+            })
+    };
 
     let events_map = ebpf
         .take_map("EVENTS")
@@ -140,6 +239,15 @@ pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
         drops,
         runq,
     })
+}
+
+fn raw_program<'a>(ebpf: &'a mut Ebpf, name: &str) -> Result<&'a mut RawTracePoint> {
+    let program: &mut RawTracePoint = ebpf
+        .program_mut(name)
+        .with_context(|| format!("missing process filter program {name}"))?
+        .try_into()?;
+    program.load().with_context(|| format!("loading {name}"))?;
+    Ok(program)
 }
 
 /// Fill the kernel-side `FILTER` array from the config.

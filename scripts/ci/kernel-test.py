@@ -1,0 +1,289 @@
+"""Guest entry point. Any failure prevents the VM success marker."""
+from contextlib import ExitStack, contextmanager
+import ctypes
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import time
+import threading
+
+version, mode = Path("/test-args").read_text().splitlines()
+kernel = os.uname().release
+print("Running on", kernel)
+assert kernel.startswith(version + ".")
+assert Path("/sys/kernel/btf/vmlinux").is_file()
+
+
+def cli(*args):
+    return subprocess.check_output(["blackbox", *args], text=True, timeout=15)
+
+
+def perf_counters(stack):
+    # A zero return from a BPF tracepoint can hide the event from perf.
+    # Open counting listeners for every hook on all vCPUs before the child runs.
+    libc = ctypes.CDLL(None, use_errno=True)
+    counters = {}
+    for name in ("switch", "wakeup", "wakeup_new", "process_fork", "process_exec", "process_exit"):
+        event = int(Path(f"/sys/kernel/tracing/events/sched/sched_{name}/id").read_text())
+        # x86_64 perf_event_open, PERF_TYPE_TRACEPOINT, PERF_ATTR_SIZE_VER0.
+        attr = struct.pack("=IIQ48x", 2, 64, event)
+        counters[name] = []
+        for cpu in os.sched_getaffinity(0):
+            fd = libc.syscall(298, attr, -1, cpu, -1, 0)
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), name)
+            stack.callback(os.close, fd)
+            counters[name].append(fd)
+    return counters
+
+
+@contextmanager
+def recording(*args):
+    with subprocess.Popen(["blackboxd", *args]) as daemon:
+        try:
+            for _ in range(300):
+                assert daemon.poll() is None, "daemon exited"
+                if Path("/run/blackbox/blackboxd.sock").exists():
+                    status = cli("status")
+                    if "starting up" not in status:
+                        break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("daemon startup timed out")
+            print(status)
+            assert "bpf collection    attached" in status
+            assert "runq latency    measured" in status
+            yield status
+            cli("stop")
+            assert daemon.wait(timeout=5) == 0
+        finally:
+            if daemon.poll() is None:
+                daemon.kill()
+
+
+def smoke():
+    with recording():
+        # One known child must be seen on all three lifecycle hooks.
+        with ExitStack() as stack:
+            counters = perf_counters(stack)
+            with subprocess.Popen(["/bin/busybox", "sleep", "0.05"]) as child:
+                assert child.wait(timeout=5) == 0
+            for name, fds in counters.items():
+                count = sum(int.from_bytes(os.read(fd, 8), "little") for fd in fds)
+                assert count > 0, f"perf could not observe sched_{name}"
+        time.sleep(0.3)
+        cli("dump", "-o", "/tmp/trace.json")
+        trace = json.loads(Path("/tmp/trace.json").read_bytes())
+        assert trace["runq_measured"]
+        pid = child.pid
+        kinds = {e["kind"] for e in trace["lifecycle"]
+                 if e["peer_pid" if e["kind"] == "fork" else "pid"] == pid}
+        assert kinds == {"fork", "exec", "exit"}, kinds
+        switches = [e for e in trace["events"] if e["next_pid"] == pid]
+        assert any(e.get("runq_ns", 0) > 0 for e in switches), switches
+        assert any(e["prev_pid"] == pid for e in trace["events"])
+        assert "run-queue latency" in cli("report", "/tmp/trace.json")
+        assert json.loads(cli("report", "/tmp/trace.json", "--perfetto"))["traceEvents"]
+        print("Switches:", len(trace["events"]), "child:", pid, "lifecycle:", sorted(kinds))
+        if mode == "compare":
+            subprocess.run(["python3", "-u", "/compare.py"], check=True, timeout=45)
+
+
+def process_scope():
+    # Both workers exit before the dump. The daemon must see new and
+    # existing threads without a procfs snapshot or a list of their TIDs.
+    tgid = os.getpid()
+    config = Path("/tmp/process.toml")
+    config.write_text(f"[bpf]\nfilter_tgids = [{tgid}]\n")
+    go = threading.Event()
+
+    def work():
+        go.wait()
+        for _ in range(6):
+            time.sleep(0.01)
+
+    workers = [threading.Thread(target=work, daemon=True) for _ in range(2)]
+    workers[0].start()
+    with recording("--config", config) as status:
+        assert f"all threads of process(es) [{tgid}]" in status
+        workers[1].start()
+        go.set()
+        # Another process running the same executable is outside the scope.
+        with subprocess.Popen(["python3", "-c", "import time; time.sleep(.05)"]) as child:
+            assert child.wait(timeout=5) == 0
+        for thread in workers:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        time.sleep(0.2)
+        path = "/tmp/process.json"
+        cli("dump", "-o", path)
+        dump = json.loads(Path(path).read_text())
+        assert dump["schema_version"] == 4 and dump["filter_tgids"] == [tgid]
+        for event in dump["events"]:
+            assert tgid in (event.get("prev_tgid"), event.get("next_tgid")), event
+            if event.get("next_tgid") != tgid:
+                assert not event.get("runq_ns")
+        for thread in workers:
+            tid = thread.native_id
+            assert any(e["next_pid"] == tid and e.get("next_tgid") == tgid and e.get("runq_ns")
+                       for e in dump["events"])
+            assert any(e["pid"] == tid and e["kind"] == "exit" for e in dump["lifecycle"])
+        assert all(e["pid"] != child.pid for e in dump["lifecycle"])
+        report = cli("report", path)
+        assert "CPU by process" in report and f"tgid {tgid}" in report
+        assert all(f"tid {t.native_id}" in report for t in workers)
+        assert all(e["tgid"] == tgid for e in dump["lifecycle"])
+        trace = json.loads(cli("report", path, "--perfetto"))
+        sched = [e for e in trace["traceEvents"] if e.get("cat") == "sched"]
+        assert all(e["pid"] == tgid for e in sched)
+        tids = {e["tid"] for e in sched}
+        assert tids == {tgid, *(t.native_id for t in workers)}, tids
+        print("Process scope passed for worker TIDs", sorted(tids))
+
+
+def cgroup_attribution():
+    # The same executable in two cgroups must be told apart, and a cgroup
+    # removed before the dump keeps its ID without a path.
+    root = Path("/sys/fs/cgroup")
+    groups = {name: root / name for name in ("svc-a", "svc-b", "gone")}
+    for group in groups.values():
+        group.mkdir()
+    ids = {name: group.stat().st_ino for name, group in groups.items()}
+    config = Path("/tmp/cgroups.toml")
+    config.write_text("[bpf]\ncgroups = true\n")
+    spin = "echo $$ > {}/cgroup.procs; i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done"
+    with recording("--config", config) as status:
+        assert "cgroups         recorded" in status
+        children = {}
+        for name, group in groups.items():
+            with subprocess.Popen(["/bin/busybox", "sh", "-c", spin.format(group)]) as child:
+                assert child.wait(timeout=30) == 0
+            children[name] = child.pid
+        groups["gone"].rmdir()
+        time.sleep(0.2)
+        path = "/tmp/cgroups.json"
+        cli("dump", "-o", path)
+    dump = json.loads(Path(path).read_text())
+    assert dump["schema_version"] == 3 and dump["cgroups_recorded"]
+    assert "filter_tgids" not in dump
+    assert all("prev_tgid" not in e and "next_tgid" not in e for e in dump["events"])
+    assert all(not e.get("tgid") for e in dump["lifecycle"])
+    names = {c["id"]: c["path"] for c in dump["cgroups"]}
+    for name, pid in children.items():
+        seen = {e["next_cgroup"] for e in dump["events"] if e["next_pid"] == pid}
+        assert ids[name] in seen, (name, seen, ids)
+        assert all(e["prev_cgroup"] in seen for e in dump["events"] if e["prev_pid"] == pid)
+    assert names[ids["svc-a"]] == "/svc-a" and names[ids["svc-b"]] == "/svc-b", names
+    assert names[ids["gone"]] is None, names
+    assert names[root.stat().st_ino] == "/", names
+    report = cli("report", path)
+    assert "cpu by cgroup" in report and "/svc-a" in report and "/svc-b" in report
+    assert f"cgroup {ids['gone']} (removed before the dump)" in report
+    trace = json.loads(cli("report", path, "--perfetto"))
+    labels = {e["args"].get("cgroup") for e in trace["traceEvents"]
+              if e.get("name") == "on-cpu" and e["tid"] == children["svc-a"]}
+    assert "/svc-a" in labels, labels
+    print("Cgroup attribution passed for", {n: ids[n] for n in groups})
+
+
+def cgroup_scope():
+    # Only /svc-a and /later and below. /later does not exist at startup, a
+    # child cgroup appears after attachment, and /svc-a is recreated with a
+    # new ID as `systemctl restart` does. /svc-b runs the same loop outside.
+    root = Path("/sys/fs/cgroup")
+    for name in ("svc-a", "svc-b"):
+        (root / name).mkdir(exist_ok=True)
+    config = Path("/tmp/scope.toml")
+    config.write_text('[bpf]\nfilter_cgroups = ["/svc-a", "/later"]\n')
+    spin = "echo $$ > {}/cgroup.procs; i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done"
+
+    def run(group):
+        with subprocess.Popen(["/bin/busybox", "sh", "-c", spin.format(group)]) as child:
+            assert child.wait(timeout=30) == 0
+        return child.pid
+
+    with recording("--config", config) as status:
+        assert "cgroups /svc-a, /later and below" in status, status
+        assert "not present     /later" in status, status
+        (root / "svc-a" / "child").mkdir()
+        kept = {"child": run(root / "svc-a" / "child")}
+        outside = run(root / "svc-b")
+        (root / "svc-a" / "child").rmdir()
+        old_id = (root / "svc-a").stat().st_ino
+        (root / "svc-a").rmdir()
+        (root / "svc-a").mkdir()
+        (root / "later").mkdir()
+        assert (root / "svc-a").stat().st_ino != old_id
+        time.sleep(1.2)  # two refresh periods
+        assert "not present" not in cli("status")
+        kept["restarted"] = run(root / "svc-a")
+        kept["later"] = run(root / "later")
+        time.sleep(0.2)
+        path = "/tmp/scope.json"
+        cli("dump", "-o", path)
+    dump = json.loads(Path(path).read_text())
+    assert dump["schema_version"] == 5 and dump["filter_cgroups"] == ["/svc-a", "/later"]
+    names = {c["id"]: c["path"] for c in dump["cgroups"]}
+    for name, pid in kept.items():
+        ids = {e["next_cgroup"] for e in dump["events"] if e["next_pid"] == pid}
+        assert ids and 0 not in ids, (name, ids)
+        assert any(e["pid"] == pid and e["kind"] == "exit" for e in dump["lifecycle"]), name
+    assert names[next(e["next_cgroup"] for e in dump["events"]
+                      if e["next_pid"] == kept["later"])] == "/later"
+    assert all(e.get("next_cgroup", 0) == 0 for e in dump["events"] if e["next_pid"] == outside)
+    assert all(e.get("prev_cgroup", 0) == 0 for e in dump["events"] if e["prev_pid"] == outside)
+    assert all(e["pid"] != outside for e in dump["lifecycle"])
+    assert "/svc-b" not in names.values(), names
+    report = cli("report", path)
+    assert "cgroups /svc-a, /later and below" in report and "/later" in report
+    assert f"pid {outside} " not in report, report
+    print("Cgroup scope passed for", kept, "outside", outside)
+
+
+def cmdlines():
+    # Arguments are recorded, long ones are cut and flagged, and the
+    # environment that follows argv in memory never appears.
+    config = Path("/tmp/cmdlines.toml")
+    config.write_text("[bpf]\ncmdlines = true\n")
+    secret = "env-secret-" + "x" * 20
+    long_arg = "a" * 300
+    with recording("--config", config) as status:
+        assert "exec arguments  recorded" in status
+        env = dict(os.environ, BLACKBOX_SECRET=secret)
+        for args in (["echo", "hello world", "two"], ["echo", long_arg]):
+            subprocess.run(["/bin/busybox", *args], check=True, env=env,
+                           stdout=subprocess.DEVNULL)
+        time.sleep(0.2)
+        path = "/tmp/cmdlines.json"
+        cli("dump", "-o", path)
+    text = Path(path).read_text()
+    assert secret not in text, "environment leaked into the dump"
+    execs = [e for e in json.loads(text)["lifecycle"]
+             if e["kind"] == "exec" and e["name"].endswith("busybox")]
+    argvs = [e.get("argv") for e in execs]
+    assert ["/bin/busybox", "echo", "hello world", "two"] in argvs, argvs
+    cut = [e for e in execs if e.get("argv", [""])[1:2] == ["echo"]
+           and e["argv"][-1].startswith("aaa")]
+    assert cut and cut[0]["argv_truncated"], cut
+    assert len("\0".join(cut[0]["argv"])) <= 248
+    report = cli("report", path)
+    assert "/bin/busybox echo hello world two" in report, report
+    print("Command lines passed:", len(execs), "execs")
+
+
+smoke()
+if mode == "smoke":
+    cmdlines()
+    process_scope()
+    cgroup_attribution()
+    cgroup_scope()
+elif mode == "bench":
+    for pid in ("", "999999"):
+        subprocess.run(["bash", "/bench.sh"], check=True,
+                       env=dict(os.environ, FILTER_PIDS=pid, KEEP="/tmp/bench.json",
+                                PIN_BENCH="0", REPS="7"))
+        if pid:
+            dump = json.loads(Path("/tmp/bench.json").read_text())
+            assert dump["filter_pids"] == [int(pid)] and not dump["events"]

@@ -25,6 +25,7 @@
 #   PIN_BENCH / PIN_DAEMON   CPU sets for the workload / daemon (needs taskset)
 #   FILTER_PIDS  comma-separated pids; exercises the [bpf] filter_pids knob
 #                (e.g. FILTER_PIDS=999999 to prove a filtered daemon is idle)
+#   CGROUPS=1    record cgroups ([bpf] cgroups = true); not with FILTER_PIDS
 #   KEEP      where to copy the traced dump (default: ./blackbox-bench-traced.json)
 set -euo pipefail
 
@@ -66,17 +67,12 @@ CLK_TCK=$(getconf CLK_TCK)
 # reduces noise rather than removing it). Only when taskset exists (util-linux).
 PIN_BENCH=${PIN_BENCH:-0-1}
 PIN_DAEMON=${PIN_DAEMON:-2-3}
-HAVE_TASKSET=""
+BENCH_CMD=("$BENCH")
+DAEMON_CMD=("$BLACKBOXD")
 if command -v taskset >/dev/null 2>&1 && [ "$(nproc)" -ge 4 ]; then
-  HAVE_TASKSET=1
+  BENCH_CMD=(taskset -c "$PIN_BENCH" "$BENCH")
+  DAEMON_CMD=(taskset -c "$PIN_DAEMON" "$BLACKBOXD")
 fi
-bench_cmd() {
-  if [ -n "$HAVE_TASKSET" ]; then
-    taskset -c "$PIN_BENCH" "$BENCH" "$@"
-  else
-    "$BENCH" "$@"
-  fi
-}
 
 # utime+stime in clock ticks, robust to spaces in comm (which shifts awk fields).
 read_ticks() {
@@ -98,15 +94,17 @@ echo "blackbox overhead benchmark"
 echo "  workload      $SCENARIO, rounds=$ROUNDS"
 echo "  reps          $REPS per phase"
 echo "  cpus          $(nproc)"
+echo "  filter_pids   ${FILTER_PIDS:-all}"
 echo
 
 # ---------------------------------------------------------------------------
 # Baseline: no daemon.
 # ---------------------------------------------------------------------------
-BASE_FILE=$(mktemp)
+BASE_FILE=$WORK/baseline
 echo "baseline (no daemon)…"
+"${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 4))" >/dev/null   # same warmup as traced
 for i in $(seq 1 "$REPS"); do
-  ns=$(bench_cmd "$SCENARIO" "$ROUNDS" | elapsed_ns)
+  ns=$("${BENCH_CMD[@]}" "$SCENARIO" "$ROUNDS" | elapsed_ns)
   echo "  rep $i: $ns ns"
   echo "$ns" >> "$BASE_FILE"
 done
@@ -118,6 +116,13 @@ BASE_MIN=$(sort -n "$BASE_FILE" | head -1)
 # ---------------------------------------------------------------------------
 mkdir -p "$WORK/dumps"
 cat > "$WORK/config.toml" <<EOF
+# Keep automatic dumps and their I/O out of the timed phase.
+[pressure]
+cpu = { enabled = false }
+memory = { enabled = false }
+io = { enabled = false }
+oom = { enabled = false }
+
 [dump]
 dir = "$WORK/dumps"
 keep_last = 3
@@ -126,20 +131,18 @@ EOF
 # Optional pid filter, appended when FILTER_PIDS is set — turns the traced
 # phase into a measurement of the filter's mitigation (see docs/overhead.md).
 if [ -n "${FILTER_PIDS:-}" ]; then
-  filter_array="$(echo "$FILTER_PIDS" | tr ',' ' ' | sed 's/ /, /g')"
+  filter_array=$(echo "$FILTER_PIDS" | tr -d '[:space:]' | sed 's/,/, /g')
   printf '[bpf]\nfilter_pids = [%s]\n' "$filter_array" >> "$WORK/config.toml"
+elif [ "${CGROUPS:-0}" = 1 ]; then
+  printf '[bpf]\ncgroups = true\n' >> "$WORK/config.toml"
 fi
 
-if [ -n "$HAVE_TASKSET" ]; then
-  taskset -c "$PIN_DAEMON" "$BLACKBOXD" --config "$WORK/config.toml" >"$WORK/daemon.log" 2>&1 &
-else
-  "$BLACKBOXD" --config "$WORK/config.toml" >"$WORK/daemon.log" 2>&1 &
-fi
+"${DAEMON_CMD[@]}" --config "$WORK/config.toml" >"$WORK/daemon.log" 2>&1 &
 DAEMON_PID=$!
 
 attached=0
 for _ in $(seq 1 50); do
-  if "$BLACKBOX" status 2>/dev/null | grep -qE '^bpf collection +attached$'; then
+  if status=$("$BLACKBOX" status 2>/dev/null) && grep -qE '^bpf collection +attached$' <<<"$status"; then
     attached=1
     break
   fi
@@ -150,16 +153,23 @@ done
   cat "$WORK/daemon.log" >&2
   die "daemon did not attach its BPF program"
 }
+grep -qE "^  pid +$DAEMON_PID$" <<<"$status" || die "connected to a different daemon"
+if [ -n "${FILTER_PIDS:-}" ]; then
+  grep -Fq "pid(s): [$filter_array]" <<<"$status" || die "PID filter was not applied"
+fi
+if [ "${CGROUPS:-0}" = 1 ]; then
+  grep -q "cgroups         recorded" <<<"$status" || die "cgroup recording was not applied"
+fi
 echo "daemon attached (pid $DAEMON_PID)"
 
-TRACED_FILE=$(mktemp)
+TRACED_FILE=$WORK/traced
 echo "traced (blackboxd collecting)…"
-bench_cmd "$SCENARIO" "$((ROUNDS / 4))" >/dev/null   # warm up, not measured
+"${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 4))" >/dev/null   # warm up, not measured
 
 TICKS_BEFORE=$(read_ticks "$DAEMON_PID")
 WALL_START=$(date +%s.%N)
 for i in $(seq 1 "$REPS"); do
-  ns=$(bench_cmd "$SCENARIO" "$ROUNDS" | elapsed_ns)
+  ns=$("${BENCH_CMD[@]}" "$SCENARIO" "$ROUNDS" | elapsed_ns)
   echo "  rep $i: $ns ns"
   echo "$ns" >> "$TRACED_FILE"
 done
@@ -171,7 +181,7 @@ TRACED_MIN=$(sort -n "$TRACED_FILE" | head -1)
 # Optional best-effort perf counter; not all environments allow it.
 PERF_LINE=""
 if command -v perf >/dev/null 2>&1; then
-  if perf stat -e context-switches -x, bench_cmd "$((ROUNDS / 2))" >/dev/null 2>"$WORK/perf.err"; then
+  if perf stat -e context-switches -x, "${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 2))" >/dev/null 2>"$WORK/perf.err"; then
     n=$(grep -E '^[0-9,]+' "$WORK/perf.err" | head -1 | cut -d, -f1 | tr -d ' ')
     PERF_LINE="  perf context-switches (~$((ROUNDS / 2)) rounds): ${n:-?}"
   fi
@@ -179,7 +189,7 @@ fi
 
 # A dump while still tracing, so the self-overhead report is available too.
 DUMP="$WORK/dumps/traced.json"
-"$BLACKBOX" dump -o "$DUMP" >/dev/null 2>&1 || true
+"$BLACKBOX" dump -o "$DUMP" >/dev/null
 
 # ---------------------------------------------------------------------------
 # Report.
@@ -204,9 +214,10 @@ echo
 
 if [ -s "$DUMP" ]; then
   echo "daemon self-overhead as seen by its own report (trace window):"
-  "$BLACKBOX" report "$DUMP" --top 6 2>/dev/null | sed -n '/top cpu consumers/,/^$/p' | sed 's/^/  /'
+  "$BLACKBOX" report "$DUMP" --top 6 | awk '/^(run-queue latency|longest scheduler delays)/ { show=0 } /^top cpu consumers/ { show=1 } show {print "  " $0}'
 fi
 
 # Preserve the trace before cleanup removes the working directory.
 KEEP=${KEEP:-$(pwd -P)/blackbox-bench-traced.json}
-cp "$DUMP" "$KEEP" 2>/dev/null && echo "traced dump kept at $KEEP"
+mv "$DUMP" "$KEEP"
+echo "traced dump kept at $KEEP"

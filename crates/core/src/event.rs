@@ -12,6 +12,10 @@ pub const COMM_LEN: usize = 16;
 /// [`is_runnable_state`] for the full "still runnable" test.
 pub const TASK_RUNNING: i64 = 0;
 
+/// Linux reports uninterruptible sleep as D. This is a scheduling state,
+/// and on its own cannot establish which resource the task waited for.
+pub(crate) const TASK_UNINTERRUPTIBLE: i64 = 0x02;
+
 /// The bit the kernel reports in `prev_state` for an *involuntary* preemption.
 ///
 /// `__trace_sched_switch_state()` ignores the task state on preemption and
@@ -74,9 +78,22 @@ pub struct SchedSwitch {
     /// schema 3, so the record is still 64 bytes; an older object leaves it
     /// undefined, and the daemon zeroes it for such objects.
     pub runq_ns: u32,
+    /// Kernel thread groups, available only with process tracing. The
+    /// original 64-byte wire record ends before these two fields.
+    pub prev_tgid: u32,
+    pub next_tgid: u32,
+    /// cgroup v2 IDs (the kernfs inode of each task's default-hierarchy
+    /// cgroup) at switch time, available only when `[bpf].cgroups` is on.
+    /// 0 when not recorded.
+    pub prev_cgroup: u64,
+    pub next_cgroup: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<SchedSwitch>() == 64);
+const BASIC_SIZE: usize = offset_of!(SchedSwitch, prev_tgid);
+/// The process record without cgroup IDs, as written by objects before them.
+const PROCESS_SIZE: usize = offset_of!(SchedSwitch, prev_cgroup);
+const _: () =
+    assert!(BASIC_SIZE == 64 && PROCESS_SIZE == 72 && std::mem::size_of::<SchedSwitch>() == 88);
 
 impl SchedSwitch {
     /// Build an event from raw parts. Used by tests and by the replay path.
@@ -98,7 +115,42 @@ impl SchedSwitch {
             prev_comm: comm_bytes(prev_comm),
             next_comm: comm_bytes(next_comm),
             runq_ns: RUNQ_UNKNOWN,
+            prev_tgid: 0,
+            next_tgid: 0,
+            prev_cgroup: 0,
+            next_cgroup: 0,
         }
+    }
+
+    pub fn with_cgroups(mut self, prev: u64, next: u64) -> Self {
+        self.prev_cgroup = prev;
+        self.next_cgroup = next;
+        self
+    }
+
+    pub fn with_tgids(mut self, prev: u32, next: u32) -> Self {
+        self.prev_tgid = prev;
+        self.next_tgid = next;
+        self
+    }
+
+    /// Decode only the extended wire layouts written by the process hooks:
+    /// 72 bytes with thread groups, or 88 bytes with cgroup IDs as well.
+    pub fn from_process_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != PROCESS_SIZE && bytes.len() != std::mem::size_of::<Self>() {
+            return None;
+        }
+        let event = Self::from_bytes(&bytes[..BASIC_SIZE])?.with_tgids(
+            u32::from_ne_bytes(field(bytes, offset_of!(Self, prev_tgid))?),
+            u32::from_ne_bytes(field(bytes, offset_of!(Self, next_tgid))?),
+        );
+        if bytes.len() == PROCESS_SIZE {
+            return Some(event);
+        }
+        Some(event.with_cgroups(
+            u64::from_ne_bytes(field(bytes, offset_of!(Self, prev_cgroup))?),
+            u64::from_ne_bytes(field(bytes, offset_of!(Self, next_cgroup))?),
+        ))
     }
 
     /// The same event with a measured run-queue wait for the incoming task.
@@ -122,7 +174,7 @@ impl SchedSwitch {
     /// Decode one raw ring buffer record.
     ///
     /// The BPF program writes this struct into the ring buffer verbatim, so a
-    /// record is exactly `size_of::<SchedSwitch>()` bytes of native-endian
+    /// basic record is exactly 64 bytes of native-endian
     /// fields — both halves run on the same machine, so native endianness is
     /// correct by construction. A wrong-length record is rejected outright
     /// rather than padded or truncated: a short record would silently misparse
@@ -132,7 +184,7 @@ impl SchedSwitch {
     /// this tracks any layout change) and every copy is bounds-checked, so an
     /// unaligned or oddly-placed buffer works just as well.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != std::mem::size_of::<Self>() {
+        if bytes.len() != BASIC_SIZE {
             return None;
         }
         Some(Self {
@@ -144,6 +196,10 @@ impl SchedSwitch {
             prev_comm: field(bytes, offset_of!(Self, prev_comm))?,
             next_comm: field(bytes, offset_of!(Self, next_comm))?,
             runq_ns: u32::from_ne_bytes(field(bytes, offset_of!(Self, runq_ns))?),
+            prev_tgid: 0,
+            next_tgid: 0,
+            prev_cgroup: 0,
+            next_cgroup: 0,
         })
     }
 
@@ -221,7 +277,9 @@ mod tests {
     fn wire_size_is_stable() {
         // Changing this changes the on-disk schema and the ring buffer layout,
         // so it is an error to change it without bumping SCHEMA_VERSION.
-        assert_eq!(std::mem::size_of::<SchedSwitch>(), 64);
+        assert_eq!(BASIC_SIZE, 64);
+        assert_eq!(PROCESS_SIZE, 72);
+        assert_eq!(std::mem::size_of::<SchedSwitch>(), 88);
     }
 
     #[test]
@@ -295,6 +353,39 @@ mod tests {
         assert_eq!(offset_of!(SchedSwitch, prev_comm), 28);
         assert_eq!(offset_of!(SchedSwitch, next_comm), 44);
         assert_eq!(offset_of!(SchedSwitch, runq_ns), 60);
+    }
+
+    #[test]
+    fn process_records_require_both_group_ids_on_the_wire() {
+        let event = SchedSwitch::new(1, 2, 3, 4, 1, b"worker", b"next").with_runq(123);
+        let mut bytes = wire_bytes(&event).to_vec();
+        assert!(SchedSwitch::from_process_bytes(&bytes).is_none());
+        bytes.extend(51u32.to_ne_bytes());
+        assert!(SchedSwitch::from_process_bytes(&bytes).is_none());
+        bytes.extend(65u32.to_ne_bytes());
+        assert_eq!(
+            SchedSwitch::from_process_bytes(&bytes),
+            Some(event.with_tgids(51, 65))
+        );
+        assert!(SchedSwitch::from_bytes(&bytes).is_none());
+    }
+
+    #[test]
+    fn cgroup_records_carry_both_ids_after_the_thread_groups() {
+        let event = SchedSwitch::new(1, 2, 3, 4, 1, b"worker", b"next").with_tgids(51, 65);
+        let mut bytes = wire_bytes(&event).to_vec();
+        bytes.extend(51u32.to_ne_bytes());
+        bytes.extend(65u32.to_ne_bytes());
+        bytes.extend(0x1234u64.to_ne_bytes());
+        // Half a cgroup pair is no record at all.
+        assert!(SchedSwitch::from_process_bytes(&bytes).is_none());
+        bytes.extend(0x5678u64.to_ne_bytes());
+        assert_eq!(
+            SchedSwitch::from_process_bytes(&bytes),
+            Some(event.with_cgroups(0x1234, 0x5678))
+        );
+        assert_eq!(offset_of!(SchedSwitch, prev_cgroup), 72);
+        assert_eq!(offset_of!(SchedSwitch, next_cgroup), 80);
     }
 
     #[test]

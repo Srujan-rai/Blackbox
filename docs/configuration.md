@@ -4,6 +4,7 @@
 An annotated copy lives in [`examples/config.toml`](../examples/config.toml).
 
 - A **missing** file at the default path means defaults.
+- A missing custom `--config` path is a startup error.
 - A **malformed** file is a startup error.
 - **Unknown keys are rejected**, so a typo never becomes a silent default.
 
@@ -11,7 +12,7 @@ An annotated copy lives in [`examples/config.toml`](../examples/config.toml).
 
 ```toml
 [history]
-max_events  = 250000      # hard cap on retained events (~16 MB at 64 B each)
+max_events  = 250000      # hard cap on retained events (~22 MB at 88 B per switch)
 max_seconds = 30          # cap on the window's width
 
 [pressure]
@@ -34,7 +35,11 @@ timestamped_names = true
 
 [bpf]
 # object_path = "/usr/local/lib/blackbox/blackbox-bpf.o"
-# filter_pids = [1234, 5678]   # trace only these pids (max 32); empty = all
+# filter_pids = [1234, 5678]   # individual thread IDs
+# filter_tgids = [1234]        # alternatively, whole processes
+# cgroups      = false         # record each task's cgroup v2 at every switch
+# filter_cgroups = ["/system.slice/nginx.service"]  # or only these cgroups
+# cmdlines     = false         # keep exec arguments (may contain secrets)
 
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
@@ -43,9 +48,13 @@ timestamped_names = true
 
 ## Triggers
 
-`consecutive` is the hysteresis: a trigger needs N samples over its threshold
+`consecutive` must be at least 1. A trigger needs N samples at or above its threshold
 before it fires, and after firing it re-arms only once the reading drops back
 below the threshold. A sustained stall produces one dump, not one per sample.
+
+Use `enabled = false` to disable a trigger. Omitted fields keep their
+resource defaults. For example, `cpu = { consecutive = 2 }` keeps the 80%
+CPU pressure threshold.
 
 `oom` has no threshold or window: any advance of the kernel's `oom_kill`
 counter in `/proc/vmstat` fires it. The first reading after startup only sets
@@ -68,15 +77,19 @@ the report first.
   measure them, it never fires; the daemon logs that at startup.
 - A wait is counted when the task finally runs, so a task still stuck in the
   queue does not count yet.
-- With `filter_pids` set, only the listed tasks' waits count.
+- With either filter set, only selected threads contribute waits.
 
 ## History window
 
 The retained trace is `min(max_events / event_rate, max_seconds)` wide. At
 500k switches/s the default cap holds only ~0.5 s, which is exactly when you
-need the trace most. Raise `max_events` (memory grows at 64 B per event) or
+need the trace most. Raise `max_events` (memory grows at 88 B per switch) or
 cut ingest with `filter_pids`; `max_seconds` only widens already-quiet
 windows.
+
+`blackbox status` shows the approximate span of retained switches in seconds.
+Both streams use the same time limit, so a quiet stream cannot extend a
+dump with stale events. If both streams go quiet, the window can become empty.
 
 ## Finding the BPF object
 
@@ -91,9 +104,100 @@ The object is located by, in order:
 If nothing is found, the daemon logs why, reports `bpf_attached: false` in
 `blackbox status`, and keeps serving status and trigger dumps.
 
+## Process filter
+
+Set `[bpf].filter_tgids` to host process IDs, also called thread group
+IDs (TGIDs). For example, to trace every thread of two processes that
+run the same binary, set the following in the daemon config and restart it.
+
+```toml
+[bpf]
+filter_tgids = [1234, 5678]
+```
+
+Blackbox checks both sides of a switch at the time it happens. This
+includes workers that started before the daemon and workers that exit
+before a dump. New threads are included automatically. A fork from a
+selected process appears in its lifecycle, but a child process has its own
+TGID and needs its own entry to collect its CPU history.
+
+The list accepts up to 32 nonzero IDs. Set only one of `filter_tgids` and
+`filter_pids`. Leave both empty for machine-wide collection. IDs are
+numeric and fixed until restart. A different process reusing a selected
+ID will also match. A service restarting with a different process ID
+requires a config update and daemon restart.
+
+Process filtering needs kernel BTF and a matching BPF object. If either
+is unavailable the daemon reports the failure in `blackbox status` and
+leaves collection disabled. [Schema 4](dump-format.md#process-scoped-traces)
+preserves the process IDs for offline reports.
+
+## cgroup attribution
+
+Set `[bpf].cgroups = true` to record which cgroup v2 each task was in at
+every switch. `blackbox report` then adds a `cpu by cgroup` table: CPU time,
+share of busy time, and run-queue wait p99 and max for each service, slice
+or container. Perfetto shows the path in each slice's `cgroup` argument.
+
+```toml
+[bpf]
+cgroups = true
+```
+
+It works machine-wide or together with `filter_tgids`, but not with
+`filter_pids`, and the daemon refuses that combination at startup. It reads
+four kernel pointers per switch for each task, so it is off by default.
+Measure it with `sudo CGROUPS=1 scripts/bench.sh` before enabling it on a
+busy host.
+
+The kernel reports a cgroup by ID. The daemon turns IDs into paths when a
+dump is written by walking the cgroup2 mount, so a cgroup removed before
+the dump keeps only its ID and the report says it was removed. A host
+without a cgroup2 mount (cgroup v1 only) records every task in the root
+cgroup; the daemon logs this at startup.
+
+Like process filtering, it needs kernel BTF and a matching BPF object. If
+either is unavailable the daemon reports the failure in `blackbox status`
+and leaves collection disabled.
+
+## cgroup filter
+
+Set `[bpf].filter_cgroups` to record only tasks in those cgroup v2 paths or
+any cgroup below them. Paths are relative to the cgroup2 mount, as
+`systemd-cgls` or `/proc/<pid>/cgroup` show them:
+
+```toml
+[bpf]
+filter_cgroups = ["/system.slice/nginx.service", "/kubepods.slice"]
+```
+
+- A task counts when its cgroup, or any parent up to 24 levels, is listed.
+  Child cgroups created later are included.
+- `systemctl restart` removes a unit's cgroup and creates a new one with a
+  new ID. The daemon resolves the paths again every 0.5 s, so a restarted
+  service is recorded again within about half a second.
+- A path that does not exist yet is allowed: `blackbox status` lists it as
+  `not present`, and it is recorded once created. Check that line for typos.
+- It implies `cgroups = true`, and excludes `filter_pids` and
+  `filter_tgids`. Up to 32 paths; `/` itself, `.` and `..` are rejected.
+- Like the PID filter, only selected tasks have complete histories. The
+  other side of a kept switch carries cgroup 0 and is left out of CPU and
+  wait statistics. Dumps use [schema 5](dump-format.md#cgroup-scoped-traces).
+
+## Command lines
+
+Set `[bpf].cmdlines = true` to keep each exec's arguments, up to 248 bytes,
+so the report shows `exec: /usr/bin/rsync (pid 4121): rsync -a /data
+/backup` instead of only the path, which is cut at 15 characters. Longer command lines end with `...`.
+It costs one user-memory read per exec and works with every filter.
+
+It is off by default because arguments can contain passwords and tokens,
+and dumps keep them. Read [what is recorded](security.md#what-is-recorded)
+before enabling it.
+
 ## PID filter
 
-`[bpf].filter_pids` (up to 32 pids; empty = every process) is written into the
+`[bpf].filter_pids` (up to 32 thread IDs) is written into the
 kernel-side `FILTER` map before any tracepoint attaches.
 
 - A `sched_switch` record is kept when **either** side of the switch is listed.
@@ -102,10 +206,13 @@ kernel-side `FILTER` map before any tracepoint attaches.
 - pid `0` (the idle task) is rejected: it sits on one side of most switches
   and would quietly turn the filter back into machine-wide tracing.
 - Entries are kernel **thread** ids. Listing a multi-threaded process's pid
-  traces its main thread only; list each thread id you care about.
+  traces its main thread only. Use `filter_tgids` for all threads.
 - Run-queue latency is measured only for listed tasks. The other side of a
   kept switch has `runq_ns` 0 (unmeasured): its earlier switches and wakeups
   were filtered out, so any wait computed for it would be wrong.
+- New dumps record the PID list. Reports and Perfetto use it to exclude
+  neighbouring tasks from CPU and wait statistics. A filtered report shows
+  the share of CPU time among the selected tasks.
 
 The tracepoints still fire either way. What the filter removes is the ingest,
 decode and history cost, which is most of the daemon's CPU (see
@@ -121,5 +228,7 @@ decode and history cost, which is most of the daemon's CPU (see
 - `blackbox dump -o PATH` writes exactly there (mode `0644`). The CLI resolves
   a relative `PATH` against your working directory, and only root or the
   daemon's owner may choose a path.
-- Retention (`keep_last`) only ever deletes `blackbox.json` and
-  `blackbox-*.json`, never other files in the directory.
+- `keep_last` must be positive. Omit it for unlimited retention. Retention
+  matches `blackbox.json` and `blackbox-<timestamp>.json` with an optional
+  numeric collision suffix such as `-1` before the extension. Keep unrelated
+  files with those exact names outside the dump directory.

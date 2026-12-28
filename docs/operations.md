@@ -15,6 +15,27 @@ Loading and attaching the BPF program is the only privileged operation.
 `NOT attached` with a reason. A permissions problem and a missing object file
 produce different reasons, so the message tells you which one you have.
 
+## Private control socket
+
+Use `--socket PATH` on both programs to isolate a development daemon from
+the system service. Choose a new path inside a private directory you own.
+The daemon binds that path with mode `0600`, leaves existing files alone
+and skips the system PID file. The CLI uses only that socket for status,
+dump, start and stop. The usual paths still apply when the option is omitted.
+
+```sh
+work=$(mktemp -d)
+printf '[dump]\ndir = "%s/dumps"\n' "$work" > "$work/config.toml"
+blackboxd --no-bpf --socket "$work/control.sock" --config "$work/config.toml" &
+daemon=$!
+while [ ! -S "$work/control.sock" ] && kill -0 "$daemon" 2>/dev/null; do
+    sleep 0.05
+done
+blackbox --socket "$work/control.sock" status
+blackbox --socket "$work/control.sock" dump
+blackbox --socket "$work/control.sock" stop
+```
+
 ## Placement of the BPF object
 
 The daemon looks for the object in this order:
@@ -31,10 +52,12 @@ A *search* that finds nothing is not fatal: the daemon logs it, reports
 
 ## Tuning the window
 
-The retained window is `min(max_seconds, max_events)`. At roughly 500k
+Use the `switch history` line in `blackbox status` to see how much time
+your switches cover. At a steady rate, the window is approximately
+`min(max_seconds, max_events / switches_per_second)`. At roughly 500k
 events/second on an 8-CPU host, the default 250 000 events is only about half a
 second. If you need a longer window on a busy machine, raise `max_events`
-(each event is a 64-byte record plus queue overhead — 1M events is on the order
+(each switch is an 88-byte record plus queue overhead — 1M events is on the order
 of tens of MB). `overhead.events_evicted` in a dump tells you how much was
 thrown away to honour the cap.
 
@@ -80,7 +103,9 @@ load with run-queue latency reported as not measured. With
 `[bpf].filter_pids` set, the daemon only records lifecycle events whose subject
 is in the list (a fork matches on parent *or* child), and `blackbox status`
 prints `scope N pid(s)` so a filtered daemon cannot be mistaken for a
-machine-wide one.
+machine-wide one. With [process filtering](configuration.md#process-filter),
+status lists the selected process IDs and the report includes a CPU total
+for each process that ran.
 
 Open the Perfetto file by dragging it onto <https://ui.perfetto.dev/>.
 Lifecycle events appear there as instant markers on each process's track.

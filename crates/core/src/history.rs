@@ -18,7 +18,7 @@ use crate::event::SchedSwitch;
 /// The count cap is the one that usually binds. A busy multi-core machine
 /// emits hundreds of thousands to millions of `sched_switch` events per
 /// second (an 8-core desktop under load is ~1M/s), so 250k events is a few
-/// hundred milliseconds, not 30 seconds. 16 MB of memory buys that window;
+/// hundred milliseconds, not 30 seconds. 18 MB of switch records buys that window;
 /// raise `max_events` for a wider one, and watch `evicted` to see the cap.
 pub const DEFAULT_MAX_EVENTS: usize = 250_000;
 pub const DEFAULT_MAX_SECONDS: u64 = 30;
@@ -42,35 +42,19 @@ impl HistoryRing {
         }
     }
 
-    /// Append an event, then evict from the front until both caps hold.
+    /// Make room before pushing so a full ring never doubles its allocation.
     pub fn push(&mut self, ev: SchedSwitch) {
-        self.events.push_back(ev);
-        self.evict_to_count();
-        self.evict_to_time();
-    }
-
-    fn evict_to_count(&mut self) {
-        while self.events.len() > self.max_events {
+        if self.events.len() == self.max_events {
             self.events.pop_front();
             self.evicted += 1;
         }
+        self.evict_before(ev.ts_ns.saturating_sub(self.max_duration_ns));
+        self.events.push_back(ev);
     }
 
-    /// Evict until the window is no wider than the cap.
-    ///
-    /// Keeps at least one event so that a lone event is never evicted by its own
-    /// timestamp, and guards on non-monotonic arrival: the ring buffer delivers
-    /// events in approximately timestamp order, but across CPUs a later-arriving
-    /// record can carry a slightly earlier timestamp.
-    fn evict_to_time(&mut self) {
-        loop {
-            let span = match (self.events.front(), self.events.back()) {
-                (Some(first), Some(last)) => last.ts_ns.saturating_sub(first.ts_ns),
-                _ => 0,
-            };
-            if span <= self.max_duration_ns || self.events.len() <= 1 {
-                return;
-            }
+    /// Advance the window even when this stream goes quiet.
+    pub fn evict_before(&mut self, cutoff_ns: u64) {
+        while self.events.front().is_some_and(|e| e.ts_ns < cutoff_ns) {
             self.events.pop_front();
             self.evicted += 1;
         }
@@ -232,5 +216,18 @@ mod tests {
     fn capacity_does_not_preallocate_the_whole_window() {
         let h = HistoryRing::new(1_000_000, 30);
         assert!(h.events.capacity() <= 8192);
+    }
+
+    #[test]
+    fn rotating_a_full_ring_does_not_grow_it() {
+        let mut h = HistoryRing::new(8, 30);
+        let capacity = h.events.capacity();
+        for ts in 0..100 {
+            h.push(ev(ts));
+        }
+        assert_eq!(h.events.capacity(), capacity);
+        h.evict_before(100);
+        assert!(h.is_empty());
+        assert_eq!(h.evicted(), 100);
     }
 }

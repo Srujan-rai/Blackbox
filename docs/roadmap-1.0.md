@@ -1,0 +1,102 @@
+# Roadmap to 1.0
+
+1.0 is a promise, not a feature count: the dump schema, config keys and CLI
+stay compatible, the numbers are checked against independent tools, and the
+daemon is safe to leave running on a production machine.
+
+Each milestone below ends in a release. Effort is S (days), M (a week or two)
+or L (several weeks).
+
+## Where 0.3.0 stands
+
+Done: run-queue latency measured in BPF, the latency trigger, Perfetto
+`runnable` slices, the collector no longer tracing its own sleep, bounded
+control-socket requests, escaped task names in text output, overhead
+re-measured on kernel 7.0.
+
+Open:
+
+- CI builds the BPF object but never loads it into a kernel.
+- No daemon-to-CLI integration test in CI.
+- Old-schema coverage is one literal v1 test, not fixtures from real releases.
+- The control socket serves one client at a time; a bad client can delay
+  others by up to 2 s.
+- PID-filter overhead was last measured on v0.2.
+
+## 0.4: trust the numbers
+
+The [validation guide](validation.md) covers the kernel tests, historical
+captures and local comparisons with `runqlat` and `perf sched`. The
+[PID filter results](overhead.md#pid-filter-in-a-vm) include the workload
+and reproduction steps. The release gate still requires a passing CI matrix.
+
+| Item | Effort |
+|---|---|
+| CI job that boots kernels 5.15, 6.1, 6.8 and 7.0 in a VM, loads the object, attaches every program and checks a short dump | M |
+| Unprivileged daemon-to-CLI test (`blackboxd --no-bpf`) in CI | S |
+| Golden v1, v2 and v3 dumps from real releases; assert `report` and `--perfetto` render them | S |
+| Cross-check run-queue latency against `runqlat` and on-CPU time against `perf sched` on the same workload | M |
+| Re-measure PID-filter overhead with `scripts/bench.sh` | S |
+
+Done when: every supported kernel loads the object in CI, and the latency
+distribution agrees with `runqlat` within a stated tolerance.
+
+## 0.5: the right scope
+
+| Item | Effort |
+|---|---|
+| Process (tgid) filter, so all threads of a service are kept | M |
+| Per-cgroup attribution in the report (which container or systemd unit). Done: `[bpf].cgroups`, tested on all four kernels | M |
+| cgroup filter: record only selected cgroups and their descendants. Done: `[bpf].filter_cgroups`, follows restarts, tested on all four kernels | M |
+| Full command lines for exec events. Done: opt-in `[bpf].cmdlines`, 248 bytes, environment never read, tested on all four kernels | S/M |
+
+Done when: two services running the same binary are told apart in a dump,
+and worker restarts keep their history.
+
+## 0.6: answer "why"
+
+| Item | Effort |
+|---|---|
+| Off-CPU kernel stacks on blocking switch-out, symbolised at dump time | M |
+| Block I/O latency by device and operation, alongside the `psi_io` trigger | L |
+| IRQ and softirq time per CPU | S/M |
+
+Each source is opt-in, counted in `completeness`, and degrades to plain
+scheduler recording when the kernel lacks the hook. Overhead is measured with
+each one on and off.
+
+## 0.7: survive the incident
+
+| Item | Effort |
+|---|---|
+| Optional on-disk rolling journal with a fixed disk budget, written outside the runtime lock, so history survives a daemon crash or restart | L |
+| Control socket that serves clients concurrently | S/M |
+| Run under systemd with `CAP_BPF` and `CAP_PERFMON` instead of root | M |
+
+Done when: a killed daemon's last window can be recovered, and an interrupted
+write, a full disk and a reboot are all tested.
+
+## 0.8 and 0.9: freeze
+
+| Item | Effort |
+|---|---|
+| Final dump schema and config keys, documented as stable | S |
+| Metrics as a node_exporter textfile (run-queue percentiles, drops) | S |
+| Post-dump hook: run a local command with the dump path | S |
+| `blackbox diff` between a normal and an incident dump | S/M |
+| deb and rpm packages | M |
+| Fuzz the dump reader and the socket request parser | M |
+
+## 1.0
+
+- A written compatibility policy: which schema versions are read, how
+  config changes are deprecated, how long each kernel is supported.
+- Published overhead and supported-kernel tables, measured by the release
+  pipeline.
+- No open correctness bugs.
+
+## Out of scope
+
+- A network API or fleet server: breaks "no network".
+- A web UI: Perfetto already does this better.
+- User-space stack profiling: high cost, and `perf` already does it.

@@ -13,10 +13,15 @@
 //! latency) are drawn as `runnable` slices on the same track, so waiting is
 //! visible at a glance instead of hiding in slice arguments.
 
+use std::collections::BTreeMap;
+use std::io::Write;
+
+use serde::ser::SerializeSeq;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
 use crate::dump::Dump;
-use crate::oncpu::{self, OnCpuSlice};
+use crate::oncpu::OnCpuSlice;
 
 /// Knobs for export size versus completeness.
 #[derive(Clone, Copy, Debug)]
@@ -40,171 +45,276 @@ pub fn to_chrome_json(dump: &Dump) -> Result<String, serde_json::Error> {
 }
 
 pub fn to_chrome_json_with(dump: &Dump, opts: ExportOptions) -> Result<String, serde_json::Error> {
-    // The idle task (pid 0) runs on every CPU at once. Emitted on one track
-    // its slices overlap, which Chrome JSON cannot represent (X events on a
-    // thread must nest), so Perfetto mangles or drops them. Idle reads
-    // clearly as the gaps in the real tasks' tracks instead.
-    let all: Vec<OnCpuSlice> = dump.slices().into_iter().filter(|s| !s.is_idle()).collect();
-    let (kept, dropped) = trim(&all, opts.max_slices);
-    let base_ns = dump.window.start_monotonic_ns;
+    serde_json::to_string(&trace(dump, opts))
+}
 
-    let mut events: Vec<Value> = Vec::with_capacity(kept.len() * 2 + 4);
+/// Write a trace directly to a buffered output without a full JSON tree or
+/// output string in memory. The string API above uses the same serializer.
+pub fn write_chrome_json(
+    writer: impl Write,
+    dump: &Dump,
+    opts: ExportOptions,
+) -> serde_json::Result<()> {
+    serde_json::to_writer(writer, &trace(dump, opts))
+}
 
-    // Process-name metadata first, so tracks are labelled from the outset.
-    // Declared per unique pid: Chrome only accepts one per pid. Exec events
-    // also label their pid, since a brand-new binary may never appear as a
-    // sched slice (it ran on another CPU outside the window, or exited).
-    let mut task_meta = unique_tasks(&kept);
-    let mut declared: std::collections::HashSet<u32> =
-        task_meta.iter().map(|(pid, _)| *pid).collect();
-    for ev in &dump.lifecycle {
-        if ev.kind == crate::lifecycle::LifecycleKind::Exec
-            && !ev.comm.is_empty()
-            && declared.insert(ev.pid)
-        {
-            task_meta.push((ev.pid, ev.comm.clone()));
-        }
-    }
-    task_meta.sort_by_key(|(pid, _)| *pid);
-    for (pid, comm) in &task_meta {
-        events.push(json!({
-            "name": "process_name",
-            "ph": "M",
-            "pid": pid,
-            "tid": pid,
-            "args": { "name": comm },
-        }));
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Trace<'a> {
+    display_time_unit: &'static str,
+    other_data: Value,
+    trace_events: TraceEvents<'a>,
+}
 
-    for s in &kept {
-        let mut args = json!({ "cpu": s.cpu, "comm": s.comm });
-        // Click a slice in Perfetto to see how long the task queued for it.
-        if let Some(wait) = s.runq_ns {
-            args["runq_wait_us"] = json!(ns_to_us(wait));
-        }
-        events.push(json!({
-            "name": "on-cpu",
-            "cat": "sched",
-            "ph": "X",
-            // Chrome trace timestamps are microseconds.
-            "ts": ns_to_us(s.start_ns.saturating_sub(base_ns)),
-            // Fractional microseconds keep sub-µs slices distinct; integer
-            // truncation made adjacent short slices overlap and nest wrongly.
-            "dur": ns_to_us(s.duration_ns()).max(0.001),
-            "pid": s.pid,
-            "tid": s.pid,
-            "args": args,
-        }));
-    }
+struct TraceEvents<'a> {
+    dump: &'a Dump,
+    slices: Vec<OnCpuSlice>,
+    dropped: usize,
+    max_slices: usize,
+}
 
-    // Runnable gaps between a task's slices: it wanted a CPU and did not
-    // have one. They sit strictly between that task's on-CPU slices, so they
-    // never overlap them on the track. A wait that began before the window
-    // (a first slice's measured run-queue wait) is clipped to the window.
-    for g in oncpu::gaps(&kept).into_iter().filter(|g| g.runnable) {
-        let start = g.start_ns.max(base_ns);
-        if g.end_ns <= start {
-            continue;
-        }
-        events.push(json!({
-            "name": "runnable",
-            "cat": "sched",
-            "ph": "X",
-            "ts": ns_to_us(start - base_ns),
-            "dur": ns_to_us(g.end_ns - start).max(0.001),
-            "pid": g.pid,
-            "tid": g.pid,
-            "args": { "waiting_for_cpu_us": ns_to_us(g.end_ns - start) },
-        }));
-    }
-
-    // Lifecycle events become instant markers on their process's track, so a
-    // fork storm or a dying daemon is visible next to the scheduling picture.
-    for ev in &dump.lifecycle {
-        let (name, args) = match ev.kind {
-            crate::lifecycle::LifecycleKind::Fork => (
-                format!(
-                    "fork: {} (pid {}) -> {} (pid {})",
-                    ev.comm, ev.pid, ev.name, ev.peer_pid
-                ),
-                json!({ "child_pid": ev.peer_pid, "child_comm": ev.name }),
-            ),
-            crate::lifecycle::LifecycleKind::Exec => (
-                format!("exec: {}", ev.name),
-                json!({ "old_pid": ev.peer_pid, "path": ev.name }),
-            ),
-            crate::lifecycle::LifecycleKind::Exit => (
-                format!("exit: {} (pid {})", ev.comm, ev.pid),
-                json!({ "prio": ev.value }),
-            ),
-        };
-        events.push(json!({
-            "name": name,
-            "cat": "process",
-            "ph": "I",
-            "s": "t",
-            "ts": ns_to_us(ev.ts_ns.saturating_sub(base_ns)),
-            "pid": ev.pid,
-            "tid": ev.pid,
-            "args": args,
-        }));
-    }
-
-    // Mark where the trigger fired, so the export is self-locating.
-    events.push(json!({
-        "name": format!("trigger: {}", dump.trigger.reason),
-        "cat": "blackbox",
-        "ph": "I",
-        "s": "t",
-        "ts": ns_to_us(dump.window.end_monotonic_ns.saturating_sub(base_ns)),
-        "pid": 0,
-        "tid": 0,
-        "args": { "detail": dump.trigger.detail },
-    }));
-
-    let trace = json!({
-        "displayTimeUnit": "ms",
-        "traceEvents": events,
-        "otherData": {
+fn trace(dump: &Dump, opts: ExportOptions) -> Trace<'_> {
+    // PID 0 runs on many CPUs at once. Its overlapping slices cannot share
+    // a Chrome track. Exclude it before applying the export budget.
+    let mut slices = dump.slices();
+    slices.retain(|s| !s.is_idle());
+    let dropped = slices.len().saturating_sub(opts.max_slices);
+    Trace {
+        display_time_unit: "ms",
+        other_data: json!({
             "blackbox": {
                 "schemaVersion": dump.schema_version,
                 "trigger": dump.trigger,
                 "host": dump.host,
                 "window": dump.window,
                 "overhead": dump.overhead,
-                "slicesEmitted": kept.len(),
+                "filterPids": dump.filter_pids,
+                "filterTgids": dump.filter_tgids,
+                "filterCgroups": dump.filter_cgroups,
+                "slicesEmitted": slices.len() - dropped,
                 "slicesDroppedForSize": dropped,
             },
+        }),
+        trace_events: TraceEvents {
+            dump,
+            slices,
+            dropped,
+            max_slices: opts.max_slices,
         },
-    });
+    }
+}
 
-    serde_json::to_string(&trace)
+// These events dominate large exports. Borrow names and serialize numeric
+// fields directly so each event costs no heap allocations.
+#[derive(Serialize)]
+struct SchedEvent<'a> {
+    args: SchedArgs<'a>,
+    cat: &'static str,
+    dur: f64,
+    name: &'static str,
+    ph: &'static str,
+    pid: u32,
+    tid: u32,
+    ts: f64,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SchedArgs<'a> {
+    OnCpu {
+        comm: &'a str,
+        cpu: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        runq_wait_us: Option<f64>,
+        /// The task's cgroup path, or its ID when the path is unknown.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cgroup: Option<CgroupLabel<'a>>,
+    },
+    Runnable {
+        waiting_for_cpu_us: f64,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CgroupLabel<'a> {
+    Path(&'a str),
+    Id(u64),
+}
+
+fn cgroup_label(dump: &Dump, id: u64) -> Option<CgroupLabel<'_>> {
+    if id == 0 {
+        return None;
+    }
+    Some(
+        dump.cgroup_path(id)
+            .map_or(CgroupLabel::Id(id), CgroupLabel::Path),
+    )
+}
+
+fn process_id(tgid: u32, tid: u32) -> u32 {
+    if tgid == 0 {
+        tid
+    } else {
+        tgid
+    }
+}
+
+impl Serialize for TraceEvents<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let dump = self.dump;
+        let kept = &self.slices[self.dropped..];
+        let base_ns = dump.window.start_monotonic_ns;
+        let mut events = serializer.serialize_seq(None)?;
+
+        // Name tracks once, in pid order, including a task whose final
+        // switch-in has a wait but no time left to run in this window.
+        let mut names = BTreeMap::new();
+        for s in kept {
+            names.entry((s.tgid, s.pid)).or_insert(s.comm.as_str());
+        }
+        if self.max_slices > 0 {
+            if let Some(last) = dump
+                .events
+                .last()
+                .filter(|e| dump.tracks(e.next_pid, e.next_tgid, e.next_cgroup))
+            {
+                names
+                    .entry((last.next_tgid, last.next_pid))
+                    .or_insert(&last.next_comm);
+            }
+        }
+        for ev in &dump.lifecycle {
+            if ev.kind == crate::lifecycle::LifecycleKind::Exec && !ev.comm.is_empty() {
+                names.entry((ev.tgid, ev.pid)).or_insert(&ev.comm);
+            }
+        }
+        for ((tgid, pid), comm) in names {
+            if tgid != 0 {
+                events.serialize_element(&json!({
+                    "name": "thread_name", "ph": "M", "pid": tgid, "tid": pid,
+                    "args": { "name": comm },
+                }))?;
+                if tgid != pid {
+                    continue;
+                }
+            }
+            events.serialize_element(&json!({
+                "name": "process_name", "ph": "M", "pid": pid, "tid": pid,
+                "args": { "name": comm },
+            }))?;
+        }
+
+        for s in kept {
+            events.serialize_element(&SchedEvent {
+                name: "on-cpu",
+                cat: "sched",
+                ph: "X",
+                ts: ns_to_us(s.start_ns.saturating_sub(base_ns)),
+                dur: ns_to_us(s.duration_ns()),
+                pid: process_id(s.tgid, s.pid),
+                tid: s.pid,
+                args: SchedArgs::OnCpu {
+                    cpu: s.cpu,
+                    comm: &s.comm,
+                    runq_wait_us: s.runq_ns.map(ns_to_us),
+                    cgroup: cgroup_label(dump, s.cgroup),
+                },
+            })?;
+        }
+
+        // A wait can precede its first visible slice. Clip it to the window
+        // and omit waits that ended before the retained slice budget.
+        let earliest = if self.dropped > 0 {
+            kept.first().map_or(u64::MAX, |s| s.start_ns)
+        } else {
+            base_ns
+        };
+        if self.max_slices > 0 {
+            for (g, _) in dump
+                .gaps_with_state()
+                .filter(|(g, _)| g.runnable && g.end_ns >= earliest)
+            {
+                let start = g.start_ns.max(base_ns);
+                if g.end_ns <= start {
+                    continue;
+                }
+                let dur = ns_to_us(g.end_ns - start);
+                events.serialize_element(&SchedEvent {
+                    name: "runnable",
+                    cat: "sched",
+                    ph: "X",
+                    ts: ns_to_us(start - base_ns),
+                    dur,
+                    pid: process_id(g.tgid, g.pid),
+                    tid: g.pid,
+                    args: SchedArgs::Runnable {
+                        waiting_for_cpu_us: dur,
+                    },
+                })?;
+            }
+        }
+
+        // Lifecycle events become instant markers on their process's track, so a
+        // fork storm or a dying daemon is visible next to the scheduling picture.
+        for ev in &dump.lifecycle {
+            let (name, args) = match ev.kind {
+                crate::lifecycle::LifecycleKind::Fork => (
+                    format!(
+                        "fork: {} (pid {}) -> {} (pid {})",
+                        ev.comm, ev.pid, ev.name, ev.peer_pid
+                    ),
+                    json!({ "child_pid": ev.peer_pid, "child_comm": ev.name }),
+                ),
+                crate::lifecycle::LifecycleKind::Exec => (
+                    format!("exec: {}", ev.name),
+                    if ev.argv.is_empty() {
+                        json!({ "old_pid": ev.peer_pid, "path": ev.name })
+                    } else {
+                        json!({
+                            "old_pid": ev.peer_pid,
+                            "path": ev.name,
+                            "argv": &ev.argv,
+                            "argv_truncated": ev.argv_truncated,
+                        })
+                    },
+                ),
+                crate::lifecycle::LifecycleKind::Exit => (
+                    format!("exit: {} (pid {})", ev.comm, ev.pid),
+                    json!({ "prio": ev.value }),
+                ),
+            };
+            events.serialize_element(&json!({
+                "name": name,
+                "cat": "process",
+                "ph": "I",
+                "s": "t",
+                "ts": ns_to_us(ev.ts_ns.saturating_sub(base_ns)),
+                "pid": process_id(ev.tgid,ev.pid),
+                "tid": ev.pid,
+                "args": args,
+            }))?;
+        }
+
+        // Mark where the trigger fired, so the export is self-locating.
+        events.serialize_element(&json!({
+            "name": format!("trigger: {}", dump.trigger.reason),
+            "cat": "blackbox",
+            "ph": "I",
+            "s": "t",
+            "ts": ns_to_us(dump.window.end_monotonic_ns.saturating_sub(base_ns)),
+            "pid": 0,
+            "tid": 0,
+            "args": { "detail": dump.trigger.detail },
+        }))?;
+
+        events.end()
+    }
 }
 
 /// Chrome trace timestamps are microseconds and may be fractional.
 fn ns_to_us(ns: u64) -> f64 {
     ns as f64 / 1_000.0
-}
-
-/// Drop the oldest slices once over budget, reporting how many went.
-fn trim(slices: &[OnCpuSlice], max: usize) -> (Vec<OnCpuSlice>, usize) {
-    if slices.len() <= max {
-        return (slices.to_vec(), 0);
-    }
-    let start = slices.len() - max;
-    (slices[start..].to_vec(), start)
-}
-
-fn unique_tasks(slices: &[OnCpuSlice]) -> Vec<(u32, String)> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for s in slices {
-        if seen.insert(s.pid) {
-            out.push((s.pid, s.comm.clone()));
-        }
-    }
-    out.sort_by_key(|(pid, _)| *pid);
-    out
 }
 
 #[cfg(test)]
@@ -224,6 +334,10 @@ mod tests {
             next_pid: next,
             next_comm: format!("task{next}"),
             runq_ns: 0,
+            prev_tgid: 0,
+            next_tgid: 0,
+            prev_cgroup: 0,
+            next_cgroup: 0,
         }
     }
 
@@ -401,6 +515,32 @@ mod tests {
             .unwrap();
         assert_eq!(s["args"]["cpu"], 0);
         assert_eq!(s["args"]["comm"], "task1");
+        assert!(s["args"].get("cgroup").is_none());
+    }
+
+    #[test]
+    fn cgroups_label_slices_by_path_or_id() {
+        let mut d = sample();
+        for e in &mut d.events {
+            e.next_cgroup = if e.next_pid == 1 { 5 } else { 6 };
+        }
+        d.cgroups_recorded = true;
+        d.cgroups = vec![crate::dump::CgroupName {
+            id: 5,
+            path: Some("/a.slice".into()),
+        }];
+        let v = parse(&to_chrome_json(&d).unwrap());
+        let label = |pid: u32| {
+            v["traceEvents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["ph"] == "X" && e["tid"] == pid && e["name"] == "on-cpu")
+                .map(|e| e["args"]["cgroup"].clone())
+                .unwrap()
+        };
+        assert_eq!(label(1), "/a.slice");
+        assert_eq!(label(2), 6);
     }
 
     #[test]
@@ -449,6 +589,7 @@ mod tests {
         use crate::lifecycle::{LifecycleEvent, LifecycleKind};
         let mut d = sample();
         d.lifecycle = vec![LifecycleEvent {
+            tgid: 0,
             ts_ns: NS,
             kind: LifecycleKind::Exit,
             pid: 9,
@@ -456,6 +597,8 @@ mod tests {
             value: 120,
             comm: "worker".into(),
             name: String::new(),
+            argv: crate::lifecycle::Argv::default(),
+            argv_truncated: false,
         }];
         let v = parse(&to_chrome_json(&d).unwrap());
         let instants: Vec<&Value> = v["traceEvents"]
@@ -486,6 +629,35 @@ mod tests {
             to_chrome_json(&sample()).unwrap(),
             to_chrome_json(&sample()).unwrap()
         );
+    }
+
+    #[test]
+    fn streamed_trace_keeps_the_last_wait_without_inventing_cpu_time() {
+        let mut last = ev(2 * NS, 0, 5, 9, 1);
+        last.runq_ns = 40_000_000;
+        let mut d = dump_with(vec![ev(NS, 0, 9, 5, 1), last], 2 * NS);
+        d.runq_measured = true;
+        d.filter_pids = vec![9];
+        let mut buf = Vec::new();
+        write_chrome_json(&mut buf, &d, ExportOptions::default()).unwrap();
+        assert_eq!(buf, to_chrome_json(&d).unwrap().as_bytes());
+        let v: Value = serde_json::from_slice(&buf).unwrap();
+        let events = v["traceEvents"].as_array().unwrap();
+        assert!(events
+            .iter()
+            .all(|e| e["pid"] != 5 && e["name"] != "on-cpu"));
+        let wait = events.iter().find(|e| e["name"] == "runnable").unwrap();
+        assert_eq!(wait["pid"], 9);
+        assert_eq!(wait["dur"], 40_000.0);
+        assert_eq!(v["otherData"]["blackbox"]["filterPids"], json!([9]));
+    }
+
+    #[test]
+    fn zero_budget_omits_scheduler_slices_and_waits() {
+        let v = parse(&to_chrome_json_with(&sample(), ExportOptions { max_slices: 0 }).unwrap());
+        let events = v["traceEvents"].as_array().unwrap();
+        assert!(events.iter().all(|e| e["cat"] != "sched"));
+        assert_eq!(v["otherData"]["blackbox"]["slicesDroppedForSize"], 3);
     }
 
     #[test]

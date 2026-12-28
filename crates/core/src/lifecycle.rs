@@ -18,7 +18,7 @@
 //!   kind       u32   16   (0 fork, 1 exec, 2 exit)
 //!   pid        u32   20
 //!   peer_pid   u32   24   (fork: child; exec: pid before exec; exit: 0)
-//!   _pad       u32   28
+//!   tgid       u32   28
 //!   comm       [u8;16]  32
 //!   name       [u8;16]  48   (fork: child comm; exec: path; exit: empty)
 //! ```
@@ -48,7 +48,7 @@ pub struct LifecycleRecord {
     pub kind: u32,
     pub pid: u32,
     pub peer_pid: u32,
-    pub _pad: u32,
+    pub tgid: u32,
     pub comm: [u8; COMM_LEN],
     pub name: [u8; NAME_LEN],
 }
@@ -69,7 +69,7 @@ impl LifecycleRecord {
             kind: u32::from_ne_bytes(field(bytes, offset_of!(Self, kind))?),
             pid: u32::from_ne_bytes(field(bytes, offset_of!(Self, pid))?),
             peer_pid: u32::from_ne_bytes(field(bytes, offset_of!(Self, peer_pid))?),
-            _pad: u32::from_ne_bytes(field(bytes, offset_of!(Self, _pad))?),
+            tgid: u32::from_ne_bytes(field(bytes, offset_of!(Self, tgid))?),
             comm: field(bytes, offset_of!(Self, comm))?,
             name: field(bytes, offset_of!(Self, name))?,
         })
@@ -85,6 +85,85 @@ impl LifecycleRecord {
 
     pub fn name_str(&self) -> &str {
         comm_to_str(&self.name)
+    }
+}
+
+/// Argument bytes carried by an exec record with `[bpf].cmdlines`.
+pub const ARGS_LEN: usize = 248;
+
+/// An exec record followed by the new program's arguments: the 64-byte
+/// [`LifecycleRecord`], `args_len: u32`, `truncated: u32`, then
+/// [`ARGS_LEN`] bytes of NUL-separated arguments. 320 bytes in all.
+pub const EXEC_ARGS_SIZE: usize = 64 + 8 + ARGS_LEN;
+
+/// Decode a lifecycle ring record of either size: the plain record, or an
+/// exec record with arguments. Returns the event, with `argv` filled for the
+/// latter, or `None` for a malformed record.
+pub fn decode_lifecycle(bytes: &[u8]) -> Option<LifecycleEvent> {
+    if bytes.len() != EXEC_ARGS_SIZE {
+        return LifecycleEvent::from_record(&LifecycleRecord::from_bytes(bytes)?);
+    }
+    let record = LifecycleRecord::from_bytes(&bytes[..64])?;
+    if record.kind() != Some(LifecycleKind::Exec) {
+        return None;
+    }
+    let len = u32::from_ne_bytes(field(bytes, 64)?) as usize;
+    let truncated = u32::from_ne_bytes(field(bytes, 68)?) != 0;
+    let args = bytes.get(72..72 + len.min(ARGS_LEN))?;
+    let mut event = LifecycleEvent::from_record(&record)?;
+    event.argv = Argv::from_raw(args);
+    event.argv_truncated = truncated;
+    Some(event)
+}
+
+/// An exec's arguments, stored as one NUL-separated string.
+///
+/// The lifecycle window holds up to `max_events` entries, so one allocation
+/// per exec matters: a `Vec<String>` of 124 one-byte arguments would cost
+/// kilobytes where these bytes cost 248. Dumps still carry a JSON array.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Argv(Box<str>);
+
+impl Argv {
+    /// From the kernel's NUL-separated bytes. Trailing NULs are padding,
+    /// not empty arguments.
+    pub fn from_raw(bytes: &[u8]) -> Self {
+        let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        Self(String::from_utf8_lossy(&bytes[..end]).into())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.split('\0').filter(|_| !self.0.is_empty())
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for Argv {
+    /// NUL cannot occur inside a real argument; one in a hand-written dump
+    /// is replaced so it cannot split an argument in two.
+    fn from_iter<I: IntoIterator<Item = S>>(args: I) -> Self {
+        let joined: Vec<String> = args
+            .into_iter()
+            .map(|a| a.as_ref().replace('\0', "\u{fffd}"))
+            .collect();
+        Self(joined.join("\0").into())
+    }
+}
+
+impl Serialize for Argv {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for Argv {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Vec::<String>::deserialize(deserializer)?
+            .into_iter()
+            .collect())
     }
 }
 
@@ -121,6 +200,9 @@ impl LifecycleKind {
 pub struct LifecycleEvent {
     pub ts_ns: u64,
     pub kind: LifecycleKind,
+    /// Thread group of the subject when filtering whole processes.
+    #[serde(default, skip_serializing_if = "crate::dump::is_zero")]
+    pub tgid: u32,
     /// Subject pid: the parent for `fork`, the process itself for `exec`/`exit`.
     pub pid: u32,
     /// `fork`: the child pid. `exec`: the pid before the exec. `exit`: 0.
@@ -131,6 +213,13 @@ pub struct LifecycleEvent {
     pub comm: String,
     /// `fork`: the child's comm. `exec`: the executed path. `exit`: empty.
     pub name: String,
+    /// `exec` with `[bpf].cmdlines`: the new program's arguments, `argv[0]`
+    /// first, cut at [`ARGS_LEN`] bytes. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Argv::is_empty")]
+    pub argv: Argv,
+    /// True when `argv` was cut short; its last entry may be partial.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub argv_truncated: bool,
 }
 
 impl LifecycleEvent {
@@ -138,11 +227,14 @@ impl LifecycleEvent {
         Some(Self {
             ts_ns: record.ts_ns,
             kind: record.kind()?,
+            tgid: record.tgid,
             pid: record.pid,
             peer_pid: record.peer_pid,
             value: record.value,
             comm: record.comm_str().to_owned(),
             name: record.name_str().to_owned(),
+            argv: Argv::default(),
+            argv_truncated: false,
         })
     }
 
@@ -168,7 +260,15 @@ impl LifecycleEvent {
                 } else {
                     printable(&self.name)
                 };
-                format!("exec:  {} (pid {})", what, self.pid)
+                let mut line = format!("exec:  {} (pid {})", what, self.pid);
+                if !self.argv.is_empty() {
+                    let args: Vec<_> = self.argv.iter().map(|a| printable(a)).collect();
+                    line.push_str(&format!(": {}", args.join(" ")));
+                    if self.argv_truncated {
+                        line.push_str(" ...");
+                    }
+                }
+                line
             }
             LifecycleKind::Exit => format!(
                 "exit:  {} (pid {}, prio {})",
@@ -211,20 +311,19 @@ impl LifecycleRing {
         }
     }
 
+    /// Make room before pushing so a full ring never doubles its allocation.
     pub fn push(&mut self, ev: LifecycleEvent) {
-        self.events.push_back(ev);
-        while self.events.len() > self.max_events {
+        if self.events.len() == self.max_events {
             self.events.pop_front();
             self.evicted += 1;
         }
-        loop {
-            let span = match (self.events.front(), self.events.back()) {
-                (Some(first), Some(last)) => last.ts_ns.saturating_sub(first.ts_ns),
-                _ => 0,
-            };
-            if span <= self.max_duration_ns || self.events.len() <= 1 {
-                return;
-            }
+        self.evict_before(ev.ts_ns.saturating_sub(self.max_duration_ns));
+        self.events.push_back(ev);
+    }
+
+    /// Advance the window even when this stream goes quiet.
+    pub fn evict_before(&mut self, cutoff_ns: u64) {
+        while self.events.front().is_some_and(|e| e.ts_ns < cutoff_ns) {
             self.events.pop_front();
             self.evicted += 1;
         }
@@ -273,6 +372,7 @@ mod tests {
 
     fn exec(ts: u64, pid: u32, path: &str) -> LifecycleEvent {
         LifecycleEvent {
+            tgid: 0,
             ts_ns: ts,
             kind: LifecycleKind::Exec,
             pid,
@@ -280,6 +380,8 @@ mod tests {
             value: 0,
             comm: "bash".into(),
             name: path.into(),
+            argv: Argv::default(),
+            argv_truncated: false,
         }
     }
 
@@ -293,7 +395,7 @@ mod tests {
         out[16..20].copy_from_slice(&r.kind.to_ne_bytes());
         out[20..24].copy_from_slice(&r.pid.to_ne_bytes());
         out[24..28].copy_from_slice(&r.peer_pid.to_ne_bytes());
-        out[28..32].copy_from_slice(&r._pad.to_ne_bytes());
+        out[28..32].copy_from_slice(&r.tgid.to_ne_bytes());
         out[32..48].copy_from_slice(&r.comm);
         out[48..64].copy_from_slice(&r.name);
         out
@@ -319,7 +421,7 @@ mod tests {
             kind: KIND_FORK,
             pid: 100,
             peer_pid: 101,
-            _pad: 0,
+            tgid: 0,
             comm: {
                 let mut c = [0u8; COMM_LEN];
                 c[..4].copy_from_slice(b"init");
@@ -369,8 +471,60 @@ mod tests {
     }
 
     #[test]
+    fn exec_records_with_arguments_decode_and_render_safely() {
+        let mut bytes = vec![0u8; EXEC_ARGS_SIZE];
+        bytes[..64].copy_from_slice(&wire_bytes(&LifecycleRecord {
+            ts_ns: 5,
+            kind: KIND_EXEC,
+            pid: 42,
+            comm: *b"curl\0\0\0\0\0\0\0\0\0\0\0\0",
+            name: *b"/usr/bin/curl\0\0\0",
+            ..Default::default()
+        }));
+        let args = b"curl\0-H\0x: \x1b[2J\0";
+        bytes[64..68].copy_from_slice(&(args.len() as u32).to_ne_bytes());
+        bytes[68..72].copy_from_slice(&1u32.to_ne_bytes());
+        bytes[72..72 + args.len()].copy_from_slice(args);
+        let event = decode_lifecycle(&bytes).unwrap();
+        assert_eq!(
+            event.argv.iter().collect::<Vec<_>>(),
+            ["curl", "-H", "x: \x1b[2J"]
+        );
+        // One allocation, not one per argument.
+        assert_eq!(std::mem::size_of::<Argv>(), 16);
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(
+            json.contains(r#""argv":["curl","-H","x: \u001b[2J"]"#),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<LifecycleEvent>(&json).unwrap(),
+            event
+        );
+        let forged: Argv = ["a\0b", "c"].into_iter().collect();
+        assert_eq!(forged.iter().count(), 2);
+        assert!(event.argv_truncated);
+        let line = event.describe();
+        assert!(line.ends_with(": curl -H x: \\u{1b}[2J ..."), "{line}");
+        // A length past the buffer is clamped, not trusted.
+        bytes[64..68].copy_from_slice(&9999u32.to_ne_bytes());
+        assert_eq!(decode_lifecycle(&bytes).unwrap().argv.iter().count(), 3);
+        // Only exec carries arguments.
+        bytes[16..20].copy_from_slice(&KIND_FORK.to_ne_bytes());
+        assert!(decode_lifecycle(&bytes).is_none());
+        assert!(decode_lifecycle(&bytes[..100]).is_none());
+        assert!(decode_lifecycle(&wire_bytes(&LifecycleRecord::default())).is_some());
+        assert!(Argv::from_raw(b"").is_empty() && Argv::from_raw(b"\0\0").is_empty());
+        assert_eq!(
+            Argv::from_raw(b"x\0\0y\0").iter().collect::<Vec<_>>(),
+            ["x", "", "y"]
+        );
+    }
+
+    #[test]
     fn describe_is_human_readable_for_every_kind() {
         let fork = LifecycleEvent {
+            tgid: 0,
             ts_ns: 0,
             kind: LifecycleKind::Fork,
             pid: 1,
@@ -378,12 +532,15 @@ mod tests {
             value: 0,
             comm: "systemd".into(),
             name: "bash".into(),
+            argv: Argv::default(),
+            argv_truncated: false,
         };
         assert!(fork.describe().contains("systemd"));
         assert!(fork.describe().contains("bash"));
         let exec = exec(0, 10, "/usr/bin/ls");
         assert!(exec.describe().contains("/usr/bin/ls"));
         let exit = LifecycleEvent {
+            tgid: 0,
             ts_ns: 0,
             kind: LifecycleKind::Exit,
             pid: 7,
@@ -391,6 +548,8 @@ mod tests {
             value: 120,
             comm: "worker".into(),
             name: String::new(),
+            argv: Argv::default(),
+            argv_truncated: false,
         };
         assert!(exit.describe().contains("120"));
     }

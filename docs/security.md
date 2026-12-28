@@ -15,17 +15,29 @@ Only what the kernel puts in the scheduler tracepoints:
 - on `fork`, the child's `comm`; on `exec`, the **executed path** (up to 15
   characters, e.g. `/usr/bin/psql`)
 
-Blackbox does **not** capture command lines, arguments, environment variables
-or memory contents.
+By default Blackbox does **not** capture command lines, arguments,
+environment variables or memory contents.
+
+With `[bpf].cmdlines = true` (off by default) each recorded exec also keeps
+the new program's arguments, up to 248 bytes. Arguments can carry
+passwords, tokens or customer data (`mysql -pSECRET`, `curl -H
+"Authorization: ..."`), and dumps keep them for as long as the files
+exist. Enable it only where whoever can read the dump directory may also
+see those arguments. The BPF program reads only the `mm->arg_start` to
+`arg_end` range, never the environment that follows it, and the kernel
+VM tests check that an environment variable set for the child never
+appears in the dump. Cgroup paths (`[bpf].cgroups`) are recorded as they
+appear in the cgroup2 hierarchy and can include unit or container names.
 
 ## No network
 
 The daemon neither listens on nor dials a network socket. It speaks
 line-delimited JSON over a local Unix socket, one request per connection.
 
-## The control socket is local, not private
+## Control socket access
 
-- The socket is mode `0666`, so any local user can run `blackbox status`.
+- The default socket is mode `0666`, so any local user can run `blackbox status`.
+  An explicit [private socket](operations.md#private-control-socket) uses mode `0600`.
 - `blackbox dump` and `blackbox stop` are restricted to the daemon's owner and
   root via `SO_PEERCRED` (the kernel-reported peer identity, which cannot be
   spoofed). Set `[ipc].restrict_mutations = false` to open them to every
@@ -50,7 +62,10 @@ to a terminal.
 
 ## Dumps at rest
 
-Dumps in the dump directory are mode `0600`. Writes use a fresh `O_EXCL`
+Dumps in the dump directory are mode `0600`. A dump written to an explicit
+`blackbox dump -o PATH` (allowed only for root or the daemon owner) is
+`0644`, so it can be read straight back, unless it carries exec arguments
+from `[bpf].cmdlines`; then it is `0600` too. Writes use a fresh `O_EXCL`
 temporary file followed by a rename or hard link, so a symlink planted in a
 shared directory such as `/tmp` is replaced, never followed.
 

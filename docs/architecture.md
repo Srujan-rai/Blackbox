@@ -4,7 +4,7 @@ Blackbox is three pieces with one job each:
 
 | Piece | Runs as | Responsibility |
 |---|---|---|
-| `blackbox-bpf` | kernel (BPF) | Observe `sched_switch` and the process lifecycle (fork/exec/exit), stamp a CPU id, copy fixed 64-byte records into two ring buffers. Nothing else. |
+| `blackbox-bpf` | kernel (BPF) | Observe `sched_switch` and the process lifecycle (fork/exec/exit), stamp a CPU id, copy fixed-size records into two ring buffers. Nothing else. |
 | `blackboxd` | userspace daemon | Drain the ring buffers into bounded history windows, poll PSI + the OOM counter, answer the control socket, write dumps. |
 | `blackbox-core` | library | All analysis and formatting: interval reconstruction, PSI hysteresis, lifecycle decoding, dump schema, reports. |
 
@@ -26,9 +26,9 @@ ways:
 - `history.max_events` — a hard memory cap, and
 - `history.max_seconds` — a width cap.
 
-The retained window is the **smaller** of the two. On a quiet machine the time
-cap wins; on a busy one the event cap does. A dump records which cap was hit
-(`window.truncated`) and how many events were evicted (`overhead.events_evicted`).
+The first cap reached limits the window. A dump records whether either stream
+has evicted any events (`window.truncated`) and the cumulative eviction count
+for each stream.
 
 Lifecycle events get their own bounded window (`LifecycleRing`) with the same
 two caps. They are orders of magnitude rarer than context switches, so in
@@ -69,10 +69,12 @@ There is no on-disk history, and a crash loses the window.
    `LatencyMonitor` sample each poll; the collector fills that sample as it
    pushes events, so the history is never rescanned.
 
-Every critical section is short (a batch push, a status copy, a dump write), so
-`status` never waits behind a ring-buffer drain. Both workers re-check a
-process-wide stop flag each iteration, so `SIGINT`/`SIGTERM` shutdown is bounded
-to a few hundred milliseconds without interrupting a syscall mid-work.
+The collector reuses its batch buffers. Status and capture expire both
+streams against the monotonic clock, including during quiet periods. A dump
+copies the retained data under the runtime lock, then sorts it and streams
+JSON into a temporary file after releasing the lock. The CLI also streams
+Perfetto output so it can export a large trace without building a JSON tree
+for all its slices.
 
 ## Failure posture
 
@@ -111,6 +113,13 @@ pid 0 is the per-CPU idle task: every CPU has one, so it is "on CPU" in
 parallel and is excluded from rankings, latency and the Perfetto tracks, and
 reported as idle time instead.
 
+When the two PIDs disagree, an intervening switch is missing and the CPU
+interval is discarded. For a PID-filtered capture only listed threads have
+complete switch histories. Their neighbours stay in the raw records for
+context. Waits are paired independently by thread ID, so a switch-in at
+the very end of the trace can close a wait even if it has no CPU slice.
+A recorded fork clears any pending wait for the new child's PID.
+
 ### Run-queue latency
 
 `prev_state` only sees waits that *start* with a preemption. A task that
@@ -139,13 +148,61 @@ attached; otherwise it zeroes it and the dump says `runq_measured: false`.
 This is why the CPU id is stamped in BPF: it is not in the tracepoint payload,
 and intervals cannot be rebuilt per CPU without it.
 
+## Sharing tracepoints with perf
+
+Each formatted tracepoint entry point returns 1 after its handler finishes, including when
+a PID filter skips the event or a ring buffer fills. Returning zero in
+these programs also suppresses events for other perf listeners attached
+to that tracepoint. The default Aya tracepoint wrapper used by earlier
+builds always returned zero. The kernel tests open independent perf
+counters for all six hooks to catch a regression.
+
 ## Wire format
 
-The BPF struct and `blackbox_core::event::SchedSwitch` must stay byte-identical.
-The BPF crate asserts `size_of::<SchedSwitch>() == 64` at compile time; the
-userspace decoder rejects any record whose length is not exactly 64 rather than
-padding or truncating, because a short record would silently misparse every
-following field.
+The BPF program emits 64-byte switch records for machine-wide and
+thread-filtered collection. The raw-tracepoint hooks used for process
+filtering and cgroup recording append two 32-bit TGIDs and two 64-bit
+cgroup IDs, for 88 bytes; an older object writes 72 bytes without the
+cgroup IDs. The collector accepts only the lengths for its active mode. In
+userspace each switch occupies 88 bytes, with the extra fields zero when
+not recorded. TGIDs are kept only under `filter_tgids`: a machine-wide
+recording with cgroups zeroes them, so its dump stays schema 3.
+
+### Process filtering
+
+For `filter_tgids`, the daemon reads the kernel BTF once at startup. It
+obtains the offsets of `pid`, `tgid`, `comm`, `__state` and `exit_state`
+in `task_struct` and checks field sizes. The raw switch and wakeup hooks
+can then read the actual target tasks. The process calling a wakeup often
+belongs to a different thread group from the one it wakes.
+
+The switch hook uses the kernel's saved outgoing state when the BTF
+prototype provides it. A separate hook for older kernels reads the task
+state directly. Both convert it to the state reported by a formatted
+switch. The lifecycle hooks use the executing task's TGID and store it in
+the formerly reserved word at offset 28. The same filter array holds
+either TIDs or TGIDs for the duration of an attachment.
+
+### cgroup recording
+
+With `[bpf].cgroups` the daemon also resolves `task_struct.cgroups`,
+`css_set.dfl_cgrp`, `cgroup.kn` and `kernfs_node.id` from BTF into the
+`CGROUP_LAYOUT` map, and the raw switch hook follows that chain for both
+tasks. The result equals `bpf_get_current_cgroup_id()` for the current
+task and the inode number of the cgroup's directory. A failed read records
+0 instead of dropping the switch. IDs become paths only at dump time,
+outside the runtime lock, by walking the cgroup2 mount (`cgroupfs.rs`).
+
+`filter_cgroups` adds `kernfs_node.parent` (`__parent` since Linux 6.15)
+to the layout. A side of a switch is kept when its cgroup or an ancestor is
+in `CGROUP_FILTER`; the answer is cached per cgroup ID in the `CGROUP_KEEP`
+LRU map with the `CGROUP_GEN` generation, since a cgroup's ancestry never
+changes and IDs are not reused. The collector resolves the paths again
+every 0.5 s and, when an ID changed, replaces the map entries and bumps the
+generation, which invalidates every cached answer. The wakeup and
+lifecycle hooks use the same test on the woken or current task.
+
+### Formatted scheduler records
 
 The tracepoint record itself includes the kernel's 8-byte `trace_entry` common
 header, so payload offsets are `prev_comm` 8, `prev_pid` 24, `prev_state` 32,
@@ -172,14 +229,22 @@ The same discipline applies to the second record, `Lifecycle`
   capped to 15 characters; a bogus offset yields an empty name, never a dropped
   event.
 - `sched_process_exit` — `comm` 8, `pid` 24, `prio` 28.
+- With `[bpf].cmdlines`, the exec hook writes a 320-byte `ExecArgs`
+  record instead: the 64-byte `Lifecycle`, `args_len` and `truncated` as
+  `u32`, then 248 bytes of NUL-separated arguments copied with
+  `bpf_probe_read_user` from `current->mm->arg_start`, capped at `arg_end`.
+  The offsets of `task_struct.mm` and `mm_struct.arg_start/arg_end` come
+  from BTF into `CMDLINE_LAYOUT`. The record is reserved in the ring and
+  its argument bytes zeroed first, so no stale ring memory reaches
+  userspace. The collector tells the two record sizes apart
+  (`lifecycle::decode_lifecycle`).
 - `sched_wakeup` / `sched_wakeup_new` (no record emitted, see run-queue
   latency above) — only `pid` is read, at the offset the daemon parses from
   `sched_wakeup`'s `format` into `WAKEUP_LAYOUT` (default 24, after an inline
   `comm[16]`), for the same reason as fork.
 
-These come from the same `…/events/sched/*/format` files and were verified
-against a real kernel; they have been stable kernel ABI for the lifetime of the
-tracepoints. A lifecycle record whose `kind` is unknown is dropped in userspace,
+The [kernel matrix](validation.md#live-kernel-matrix) exercises these
+layouts with a known child process. A lifecycle record whose `kind` is unknown is dropped in userspace,
 and counted as malformed. Attaching the lifecycle tracepoints is best-effort:
 if a kernel lacks one, the daemon logs it and keeps collecting `sched_switch`.
 
@@ -188,13 +253,15 @@ if a kernel lacks one, the daemon logs it and keeps collecting `sched_switch`.
 Alongside `EVENTS` and `LIFECYCLE` the object defines `FILTER`, a plain 33-entry
 `BPF_MAP_TYPE_ARRAY` of `u32`. Slot 0 is the pid count (0 = trace everything,
 the default); slots 1–32 hold the configured pids (`[bpf].filter_pids`, capped
-at 32 by `MAX_FILTER_PIDS` in `blackbox-core`). Every program calls
-`passes_filter(pid, peer)`:
+at 32 by `MAX_FILTER_PIDS` in `blackbox-core`). The filter checks the
+PIDs carried by each event.
 
-- `sched_switch` passes `(prev_pid, next_pid)` — the event is kept when either
-  side of the switch is in the list;
-- fork passes `(parent_pid, child_pid)`; exec and exit pass `(pid, old_pid)` /
-  `(pid, 0)`.
+- `sched_switch` checks `(prev_pid, next_pid)`. A match on either side
+  keeps the event. A miss skips reading both task names and `prev_state`.
+- Fork checks `(parent_pid, child_pid)`, exec checks `(pid, old_pid)` and
+  exit checks the exiting PID.
+- Both wakeup hooks check the woken PID. Only selected tasks accumulate
+  run-queue waits.
 
 With an empty filter the lookup is one map read (slot 0 reads 0) and always
 passes. The daemon fills the map **before attaching any program** (via aya's

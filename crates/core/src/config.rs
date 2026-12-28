@@ -59,6 +59,44 @@ pub struct BpfConfig {
     /// ring buffer, decode and history only see the listed pids. Limited to
     /// [`MAX_FILTER_PIDS`] entries; more are rejected at startup.
     pub filter_pids: Vec<u32>,
+    /// Process IDs. Includes every thread, even ones created after attachment.
+    /// Select either individual threads or whole processes.
+    pub filter_tgids: Vec<u32>,
+    /// Record each task's cgroup v2 at every switch, so reports can say which
+    /// service or container was busy or starved. Off by default: it reads
+    /// four more kernel pointers per switch. Works machine-wide or with
+    /// `filter_tgids`, not with `filter_pids`.
+    pub cgroups: bool,
+    /// Record only tasks in these cgroup v2 paths or their descendants, such
+    /// as `/system.slice/nginx.service`. Paths are relative to the cgroup2
+    /// mount and re-resolved while running, so a service restart that
+    /// recreates its cgroup is followed. Implies `cgroups`.
+    pub filter_cgroups: Vec<String>,
+    /// Record each exec's arguments (up to 248 bytes) in the dump. Off by
+    /// default: command lines can carry passwords or tokens, and dumps keep
+    /// them. Works with every filter.
+    pub cmdlines: bool,
+}
+
+impl BpfConfig {
+    /// True when switches carry cgroup IDs.
+    pub fn records_cgroups(&self) -> bool {
+        self.cgroups || !self.filter_cgroups.is_empty()
+    }
+}
+
+/// A cgroup path below the root: `/a/b`, no empty, `.` or `..` component.
+/// The root itself is rejected; selecting it would record everything.
+fn valid_cgroup_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    !rest.is_empty()
+        && !path.contains('\0')
+        && rest
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 /// How many pids `[bpf].filter_pids` may list. Mirrors `FILTER_MAX` in the BPF
@@ -145,7 +183,7 @@ impl BpfConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoryConfig {
-    /// Hard cap on retained events. 16 MB at 64 bytes each.
+    /// Hard cap on retained events. 18 MB at 72 bytes per switch.
     pub max_events: usize,
     /// Hard cap on the retained window's width.
     pub max_seconds: u64,
@@ -196,12 +234,32 @@ impl Default for PressureConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PressureTriggers {
+    #[serde(deserialize_with = "deserialize_cpu")]
     pub cpu: TriggerTuning,
     pub memory: TriggerTuning,
     pub io: TriggerTuning,
     /// OOM is not a pressure level, so it has no threshold or window: it fires
     /// on the `oom_kill` counter in `/proc/vmstat` moving at all.
     pub oom: OomTuning,
+}
+
+// A partial CPU table must inherit the CPU threshold, even when it overrides
+// only e.g. `consecutive`. TriggerTuning's generic default is for memory/I/O.
+fn deserialize_cpu<'de, D: serde::Deserializer<'de>>(de: D) -> Result<TriggerTuning, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CpuTuning {
+        threshold_pct: Option<f64>,
+        #[serde(flatten)]
+        rest: TriggerTuning,
+    }
+    let cpu = CpuTuning::deserialize(de)?;
+    Ok(TriggerTuning {
+        threshold_pct: cpu
+            .threshold_pct
+            .unwrap_or_else(|| TriggerTuning::with_defaults(Resource::Cpu).threshold_pct),
+        ..cpu.rest
+    })
 }
 
 impl PressureTriggers {
@@ -364,13 +422,24 @@ impl Config {
 
     /// Load from disk.
     ///
-    /// A missing file at the default location is not an error: the daemon is
-    /// usable with no configuration at all. A malformed file always is.
+    /// Only an absent default config is optional. Propagate other IO errors
+    /// so a typo in --config never silently changes the recording scope.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e)
+                if path == Path::new(DEFAULT_CONFIG_PATH)
+                    && e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(Self::default())
+            }
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.display().to_string(),
+                    source,
+                })
+            }
+        };
         Self::from_toml(&text).map_err(|source| ConfigError::Parse {
             path: path.display().to_string(),
             source,
@@ -379,6 +448,11 @@ impl Config {
 
     /// Reject values that would misbehave at runtime.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.dump.keep_last == Some(0) {
+            return Err(ConfigError::Invalid(
+                "dump.keep_last must be at least 1 or omitted for unlimited retention".into(),
+            ));
+        }
         if self.history.max_events == 0 {
             return Err(ConfigError::Invalid(
                 "history.max_events must be at least 1".into(),
@@ -404,6 +478,12 @@ impl Config {
             ));
         }
         for t in self.pressure.triggers.expand() {
+            if t.consecutive == 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "pressure.{}.consecutive must be at least 1",
+                    t.resource.as_str()
+                )));
+            }
             if !(0.0..=100.0).contains(&t.threshold_pct) {
                 return Err(ConfigError::Invalid(format!(
                     "trigger for {} has threshold_pct {} outside 0..=100",
@@ -438,6 +518,47 @@ impl Config {
                     path.display()
                 )));
             }
+        }
+        if !self.bpf.filter_tgids.is_empty() && !self.bpf.filter_pids.is_empty() {
+            return Err(ConfigError::Invalid(
+                "choose either bpf.filter_pids or bpf.filter_tgids".into(),
+            ));
+        }
+        if !self.bpf.filter_cgroups.is_empty() {
+            if !self.bpf.filter_pids.is_empty() || !self.bpf.filter_tgids.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "choose one of bpf.filter_pids, bpf.filter_tgids and bpf.filter_cgroups".into(),
+                ));
+            }
+            if self.bpf.filter_cgroups.len() > MAX_FILTER_PIDS {
+                return Err(ConfigError::Invalid(format!(
+                    "bpf.filter_cgroups accepts up to {MAX_FILTER_PIDS} paths"
+                )));
+            }
+            if let Some(bad) = self
+                .bpf
+                .filter_cgroups
+                .iter()
+                .find(|p| !valid_cgroup_path(p))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "bpf.filter_cgroups entry {bad:?} must be an absolute path below the \
+                     cgroup2 root, like \"/system.slice/nginx.service\", without . or .."
+                )));
+            }
+        }
+        // Cgroup recording uses the process hooks, which filter by process.
+        if self.bpf.cgroups && !self.bpf.filter_pids.is_empty() {
+            return Err(ConfigError::Invalid(
+                "bpf.cgroups works machine-wide or with bpf.filter_tgids, not with \
+                 bpf.filter_pids"
+                    .into(),
+            ));
+        }
+        if self.bpf.filter_tgids.len() > MAX_FILTER_PIDS || self.bpf.filter_tgids.contains(&0) {
+            return Err(ConfigError::Invalid(format!(
+                "bpf.filter_tgids accepts up to {MAX_FILTER_PIDS} nonzero process IDs"
+            )));
         }
         if self.bpf.filter_pids.len() > MAX_FILTER_PIDS {
             return Err(ConfigError::Invalid(format!(
@@ -557,6 +678,26 @@ mod tests {
         assert_eq!(mem.threshold_pct, 5.0);
         assert_eq!(mem.window, AvgWindow::Avg10, "default kept");
         assert_eq!(mem.consecutive, 4, "default kept");
+    }
+
+    #[test]
+    fn partial_cpu_tuning_keeps_its_own_threshold() {
+        let c = Config::from_toml("[pressure]\ncpu = { consecutive = 2 }").unwrap();
+        assert_eq!(c.pressure.triggers.cpu.threshold_pct, 80.0);
+        assert_eq!(c.pressure.triggers.cpu.consecutive, 2);
+        let c = Config::from_toml("[pressure]\ncpu = { threshold_pct = 20.0 }").unwrap();
+        assert_eq!(c.pressure.triggers.cpu.threshold_pct, 20.0);
+        assert!(Config::from_toml("[pressure]\ncpu = { threshhold_pct = 10 }").is_err());
+    }
+
+    #[test]
+    fn reject_settings_that_silently_discard_incidents() {
+        for text in [
+            "[dump]\nkeep_last = 0",
+            "[pressure]\ncpu = { consecutive = 0 }",
+        ] {
+            assert!(Config::from_toml(text).unwrap().validate().is_err());
+        }
     }
 
     #[test]
@@ -708,6 +849,60 @@ mod tests {
     fn unknown_bpf_key_is_rejected() {
         let err = Config::from_toml("[bpf]\nobject_pathz = \"/x\"\n").unwrap_err();
         assert!(err.to_string().contains("object_pathz"));
+    }
+
+    #[test]
+    fn cgroups_are_off_by_default_and_exclude_thread_filters() {
+        assert!(!Config::default().bpf.cgroups);
+        assert!(!Config::default().bpf.cmdlines, "command lines are opt-in");
+        let c = Config::from_toml("[bpf]\ncmdlines = true\nfilter_pids = [3]").unwrap();
+        assert!(c.validate().is_ok() && c.bpf.cmdlines);
+        for (toml, ok) in [
+            ("cgroups = true", true),
+            ("cgroups = true\nfilter_tgids = [19]", true),
+            ("cgroups = true\nfilter_pids = [19]", false),
+        ] {
+            let cfg = Config::from_toml(&format!("[bpf]\n{toml}")).unwrap();
+            assert_eq!(cfg.validate().is_ok(), ok, "{toml}");
+            assert!(Config::from_toml(&cfg.to_toml()).unwrap().bpf.cgroups);
+        }
+    }
+
+    #[test]
+    fn cgroup_filter_takes_clean_paths_and_excludes_other_filters() {
+        let c = Config::from_toml("[bpf]\nfilter_cgroups = [\"/system.slice/a.service\"]").unwrap();
+        c.validate().unwrap();
+        assert!(c.bpf.records_cgroups() && !c.bpf.cgroups);
+        for bad in ["/", "rel", "/a/../b", "/a//b", "/./a", ""] {
+            let mut cfg = Config::default();
+            cfg.bpf.filter_cgroups = vec![bad.into()];
+            assert!(cfg.validate().is_err(), "{bad:?}");
+        }
+        let mut cfg = c.clone();
+        cfg.bpf.filter_cgroups.push("/x/".into());
+        cfg.validate().unwrap();
+        cfg.bpf.filter_tgids = vec![9];
+        assert!(cfg.validate().is_err());
+        let mut cfg = c;
+        cfg.bpf.filter_cgroups = vec!["/a".into(); MAX_FILTER_PIDS + 1];
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn process_filter_is_explicit_and_exclusive() {
+        let c = Config::from_toml("[bpf]\nfilter_tgids = [19, 28]").unwrap();
+        assert!(c.validate().is_ok());
+        assert_eq!(
+            Config::from_toml(&c.to_toml()).unwrap().bpf.filter_tgids,
+            [19, 28]
+        );
+        for entries in ["filter_tgids=[0]", "filter_pids=[19]\nfilter_tgids=[28]"] {
+            let cfg = Config::from_toml(&format!("[bpf]\n{entries}")).unwrap();
+            assert!(cfg.validate().is_err());
+        }
+        let mut cfg = Config::default();
+        cfg.bpf.filter_tgids = vec![1; MAX_FILTER_PIDS + 1];
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

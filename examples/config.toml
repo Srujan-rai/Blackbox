@@ -59,6 +59,28 @@ timestamped_names = true
 # daemon's CPU on a busy host (see docs/overhead.md).
 # filter_pids = []
 
+# Alternatively, follow all current and future threads of up to 32 processes.
+# Use host process IDs (TGIDs). Leave filter_pids empty in this mode.
+# Separate child processes have their own TGIDs.
+# filter_tgids = [1234]
+
+# Record each task's cgroup v2 at every switch, so `blackbox report` can rank
+# CPU time and run-queue waits by service or container. Off by default: it
+# costs a few extra kernel reads per switch. Not combinable with filter_pids.
+# cgroups = false
+
+# Record only tasks in these cgroup v2 paths or below them (relative to the
+# cgroup2 mount, as /proc/<pid>/cgroup shows them). Implies cgroups = true.
+# A restarted service's new cgroup is picked up within about 0.5 s; a path
+# that does not exist yet shows as "not present" in `blackbox status`.
+# Not combinable with filter_pids or filter_tgids.
+# filter_cgroups = ["/system.slice/nginx.service"]
+
+# Keep each exec's arguments (up to 248 bytes) in dumps and reports. Off by
+# default: arguments can contain passwords and tokens, and dumps keep them.
+# The environment is never read.
+# cmdlines = false
+
 [ipc]
 # Whether `blackbox dump` and `blackbox stop` require the daemon's owner or
 # root. Access is checked per request via SO_PEERCRED on the control socket

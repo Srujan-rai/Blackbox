@@ -34,16 +34,35 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          rustfmt --edition 2021 --check crates/bpf/src/main.rs
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Check scripts parse
-        run: bash -n scripts/*.sh
+        run: |
+          for script in scripts/*.sh scripts/ci/*.sh; do bash -n "$script"; done
+          python3 -m py_compile scripts/ci/*.py
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      - name: Exercise the daemon and CLI without privileges
+        run: |
+          cargo build --release --workspace --locked
+          python3 scripts/ci/ipc.py
+
+      - name: Share binaries with the kernel matrix
+        uses: actions/upload-artifact@v7
+        with:
+          name: blackbox-userspace
+          path: |
+            target/release/blackbox
+            target/release/blackboxd
+            target/release/blackbox-bench
+          if-no-files-found: error
 
   bpf:
     name: Build BPF object
@@ -105,3 +124,32 @@ jobs:
           name: blackbox-bpf-object
           path: crates/bpf/target/bpfel-unknown-none/release/blackbox-bpf
           if-no-files-found: error
+
+  kernel:
+    name: Load and trace on Linux ${{ matrix.kernel }}
+    needs: [test, bpf]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ['5.15', '6.1', '6.8', '7.0']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: blackbox-userspace
+          path: target/release
+      - uses: actions/download-artifact@v7
+        with:
+          name: blackbox-bpf-object
+          path: target/vm
+      - name: Prepare QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl busybox-static cpio qemu-system-x86
+          if [[ -e /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+      - name: Verify live BPF collection and both report formats
+        env:
+          BLACKBOX_BPF_OBJECT: target/vm/blackbox-bpf
+        run: scripts/ci/kernel-vm.sh "${{ matrix.kernel }}"

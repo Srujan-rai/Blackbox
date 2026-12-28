@@ -1,6 +1,7 @@
 # Dump format
 
-Dumps are native JSON with `schema_version: 3` (v1 and v2 traces still load). They
+Machine-wide and thread-filtered recordings use JSON schema 3. Process
+filters use schema 4. The reader accepts versions 1 through 4. All dumps
 are self-describing, so a trace from last week is still interpretable without
 the machine it came from.
 
@@ -12,8 +13,46 @@ the machine it came from.
 | `host` | hostname, kernel release, boot id, uptime at dump time |
 | `clock_offset_ns` | `CLOCK_REALTIME - CLOCK_MONOTONIC`; add it to an event timestamp for wall-clock time |
 | `events` | the `sched_switch` records, with raw monotonic ns timestamps. `runq_ns` (schema 3, omitted when 0) is how long `next_pid` waited on a run queue before this switch |
+| `filter_pids` | Optional list of traced thread IDs. When both filters are absent, readers assume machine-wide collection. Older dumps can lack this field even when recorded with a filter. |
 | `runq_measured` | `true` when the recording object measured run-queue latency. `false` (or absent) means woken tasks' waits are folded into blocked time. New in schema 3 |
-| `lifecycle` | fork/exec/exit events with `kind`, `pid`, `peer_pid`, optional `value` (exit priority), `comm` and `name` (child comm on fork, executed path on exec). New in schema 2 |
+| `lifecycle` | fork/exec/exit events with `kind`, `pid`, `peer_pid`, optional `value` (exit priority), `comm` and `name` (child comm on fork, executed path on exec). New in schema 2. With `[bpf].cmdlines`, an exec also has `argv` (the arguments, `argv[0]` first, at most 248 bytes in all) and `argv_truncated: true` when they were cut; both are omitted otherwise, and older readers ignore them |
+
+## Process-scoped traces
+
+Schema 4 adds a nonempty `filter_tgids` array of host process IDs. Each
+switch carries `prev_tgid` and `next_tgid` alongside the existing thread
+IDs `prev_pid` and `next_pid`. An omitted TGID means idle (ID zero).
+Each lifecycle record carries its subject's `tgid`, the parent's for a
+fork. Each switch must involve at least one selected process.
+
+The other side may belong to an unrelated process. Only selected threads
+contribute to CPU and wait statistics. An older reader rejects version 4
+because interpreting it as a complete machine-wide trace could attribute
+time to those neighbours. Perfetto uses the TGID as `pid` and the thread ID
+as `tid`.
+
+## cgroup attribution
+
+Dumps recorded with `[bpf].cgroups` set `cgroups_recorded: true`. Each
+switch then carries `prev_cgroup` and `next_cgroup`, the cgroup v2 ID of
+each task at the time of the switch (omitted when 0). `cgroups` lists every
+ID the events mention, sorted, as `{ "id": ..., "path": "/system.slice/x.service" }`;
+`path` is `null` for a cgroup removed before the dump was written.
+
+These fields need no new schema version: they change the meaning of no
+existing field, and a reader that ignores them still computes correct
+totals. A dump without `cgroups_recorded` must not carry cgroup IDs or
+names.
+
+## cgroup-scoped traces
+
+Schema 5 adds a nonempty `filter_cgroups` array, the configured paths, and
+requires `cgroups_recorded`. Only tasks in those cgroups or below have a
+complete switch history. Their side of each switch carries a nonzero
+`prev_cgroup`/`next_cgroup`; the other side carries 0 (omitted), even
+though that task also has a cgroup. Each switch has at least one selected
+side, and `runq_ns` is set only for a selected incoming task. An older
+reader rejects version 5 for the same reason it rejects version 4.
 
 ## Reading `prev_state`
 
@@ -29,6 +68,10 @@ When `runq_measured` is true, the time between a blocked task's wakeup and
 its next switch-in is also scheduler delay: it is split off the end of the
 blocked gap using the `runq_ns` of the switch that ended it.
 
+The blocked-time ranking shows the portion of each task's total that began
+with `prev_state = 2` (D state). This can help investigate I/O stalls.
+The scheduler alone cannot identify which resource caused a wait.
+
 pid `0` is the per-CPU idle task. It runs on every CPU at once, so reports
 count it as idle time instead of as a consumer or a delay.
 
@@ -36,7 +79,10 @@ count it as idle time instead of as a consumer or a delay.
 
 `blackbox report` validates the schema and event ordering before rendering.
 
-Kernel-side ring-buffer drops are counted by the BPF program itself (a per-CPU
-`DROPS` map, since aya's ring-buffer API does not expose overflows). A report
-with kernel drops says so loudly: totals in it are lower bounds. An object
-built before the `DROPS` map existed still loads, and its drops read `0`.
+Drops and evictions are cumulative since attachment. Process mode counts
+failed task reads as lost switches alongside ring overflow. The reported switch
+drop rate is `dropped / (recorded + evicted + dropped)`. The report lists
+lifecycle losses separately. A dropped event can make the duration of an
+interval uncertain. Blackbox skips intervals where the outgoing PID differs
+from the task last seen arriving on that CPU. An older BPF object without
+the `DROPS` map reports zero drops.
