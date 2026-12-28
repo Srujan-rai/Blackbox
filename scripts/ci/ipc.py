@@ -88,6 +88,20 @@ interval_ms = 1000
             for conn in silent:
                 conn.close()
 
+            # A request this daemon does not know (a newer CLI's) gets an
+            # error reply, not a silent hang-up.
+            with socket_mod.socket(socket_mod.AF_UNIX) as conn:
+                conn.settimeout(5)
+                conn.connect(str(socket))
+                conn.sendall(b'{"Frobnicate":null}\n')
+                reply = b""
+                while not reply.endswith(b"\n"):
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    reply += chunk
+            assert b"unknown or malformed request" in reply, reply
+
             status = cli("status")
             assert re.search(rf"^  pid +{daemon.pid}$", status, re.M), status
             assert str(socket) in status and "collection disabled by --no-bpf" in status

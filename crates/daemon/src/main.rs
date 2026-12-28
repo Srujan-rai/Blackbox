@@ -298,7 +298,17 @@ fn handle_client(
     };
     let req: Request = match serde_json::from_str(&line) {
         Ok(r) => r,
-        Err(_) => return Ok(()),
+        Err(_) => {
+            // A newer client's request, or garbage: say so rather than hang
+            // up, so the client can tell "unsupported" from "daemon died".
+            let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
+            let msg = serde_json::to_string(&Response::Error(
+                "unknown or malformed request; is this CLI newer than the daemon?".into(),
+            ))?;
+            let _ = (&stream).write_all(msg.as_bytes());
+            let _ = (&stream).write_all(b"\n");
+            return Ok(());
+        }
     };
 
     // Who is on the other end? Checked once, before the request body is even

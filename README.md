@@ -318,6 +318,7 @@ Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md)
 | [Configuration](docs/configuration.md) | Every option, triggers, window sizing, PID filter, dump files |
 | [Architecture](docs/architecture.md) | Threads, failure posture, interval reconstruction, wire formats |
 | [Dump format](docs/dump-format.md) | Schema fields, `prev_state` meanings, completeness counters |
+| [Compatibility](docs/compatibility.md) | What 1.x keeps stable: dumps, config keys, journal, CLI/daemon/object mixing, supported kernels |
 | [Operations](docs/operations.md) | Running it for real, troubleshooting |
 | [Security](docs/security.md) | Privileges, what is recorded, socket access, dumps at rest |
 | [Overhead](docs/overhead.md) | Benchmark method and results |

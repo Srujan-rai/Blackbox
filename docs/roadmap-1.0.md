@@ -34,7 +34,7 @@ and reproduction steps. The release gate still requires a passing CI matrix.
 |---|---|
 | CI job that boots kernels 5.15, 6.1, 6.8 and 7.0 in a VM, loads the object, attaches every program and checks a short dump | M |
 | Unprivileged daemon-to-CLI test (`blackboxd --no-bpf`) in CI | S |
-| Golden v1, v2 and v3 dumps from real releases; assert `report` and `--perfetto` render them | S |
+| Golden v1, v2 and v3 dumps from real releases; assert `report` and `--perfetto` render them. Done: `crates/cli/tests/fixtures/v{1,2,3}.json` from real captures (provenance in the fixtures README), rendered in both formats by `crates/cli/tests/golden.rs` | S |
 | Cross-check run-queue latency against `runqlat` and on-CPU time against `perf sched` on the same workload | M |
 | Re-measure PID-filter overhead with `scripts/bench.sh` | S |
 
@@ -90,7 +90,9 @@ write, a full disk and a reboot are all tested.
 ## 1.0
 
 - A written compatibility policy: which schema versions are read, how
-  config changes are deprecated, how long each kernel is supported.
+  config changes are deprecated, how long each kernel is supported. Done:
+  [compatibility.md](compatibility.md); a newer CLI now parses any older
+  daemon's `status`, and an unknown request gets an error reply.
 - Published overhead and supported-kernel tables, measured by the release
   pipeline.
 - No open correctness bugs.
