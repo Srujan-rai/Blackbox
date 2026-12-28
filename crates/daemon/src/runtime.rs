@@ -52,6 +52,9 @@ pub struct Runtime {
     host_snapshot: HostSnapshot,
     bpf_attached: bool,
     bpf_error: Option<String>,
+    /// Privileges missing for an optional part of collection (see
+    /// `blackbox_core::caps::warnings`); shown by `blackbox status`.
+    privilege_warnings: Vec<String>,
     runq_measured: bool,
     missing_cgroups: Vec<String>,
     block_io: BlockIoRing,
@@ -306,6 +309,7 @@ impl Runtime {
             host_snapshot,
             bpf_attached: false,
             bpf_error: None,
+            privilege_warnings: Vec::new(),
             runq_measured: false,
             missing_cgroups: Vec::new(),
             block_io,
@@ -559,6 +563,18 @@ impl Runtime {
 
     pub fn bpf_error(&self) -> &Option<String> {
         &self.bpf_error
+    }
+
+    pub fn set_privilege_warnings(&mut self, warnings: Vec<String>) {
+        self.privilege_warnings = warnings;
+    }
+
+    pub fn add_privilege_warnings(&mut self, warnings: Vec<String>) {
+        self.privilege_warnings.extend(warnings);
+    }
+
+    pub fn privilege_warnings(&self) -> &[String] {
+        &self.privilege_warnings
     }
 
     pub fn last_trigger_reason(&self) -> &Option<String> {

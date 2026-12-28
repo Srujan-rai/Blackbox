@@ -344,6 +344,7 @@ fn handle_client(
                     config_path: config_path.to_string(),
                     bpf_attached: rt.bpf_attached(),
                     bpf_error: rt.bpf_error().clone(),
+                    privilege_warnings: rt.privilege_warnings().to_vec(),
                     filter_pids: rt.config().bpf.filter_pids.clone(),
                     filter_tgids: rt.config().bpf.filter_tgids.clone().into_boxed_slice(),
                     runq_measured: rt.runq_measured(),
@@ -434,13 +435,13 @@ fn handle_client(
 
 /// Is an explicit `dump -o PATH` acceptable from this caller?
 ///
-/// The daemon writes the file with its own (usually root) privileges, so a
-/// path chosen by somebody else is a file-overwrite primitive: only root or
-/// the daemon's owner may name one, even when `restrict_mutations = false`
-/// lets everyone trigger dumps into the dump directory. The path must also be
-/// absolute: a relative one would resolve against the daemon's working
-/// directory (`/` under systemd), not the caller's. The CLI absolutises paths
-/// before sending them.
+/// The daemon writes the file with its own privileges (root, or the service
+/// user of `contrib/blackboxd.service`), so a path chosen by somebody else is
+/// a file-overwrite primitive: only root or the daemon's owner may name one,
+/// even when `restrict_mutations = false` lets everyone trigger dumps into
+/// the dump directory. The path must also be absolute: a relative one would
+/// resolve against the daemon's working directory (`/` under systemd), not
+/// the caller's. The CLI absolutises paths before sending them.
 fn check_output_path(output: Option<&str>, privileged: bool) -> Result<(), String> {
     let Some(output) = output else { return Ok(()) };
     if !privileged {
@@ -677,6 +678,11 @@ fn main() -> anyhow::Result<()> {
     } else {
         match resolve_bpf_object(&runtime) {
             Ok(object) => {
+                // Say up front what this process may do: under the systemd
+                // unit it is a service user with a few capabilities, not root.
+                let stacks = lock_runtime(&runtime).config().bpf.stacks;
+                let warnings = blackboxd::privilege::log_startup(stacks);
+                lock_runtime(&runtime).set_privilege_warnings(warnings);
                 let runtime_for_worker = runtime.clone();
                 workers.push(spawn_worker("bpf-collector", move || {
                     run_collector(runtime_for_worker, object)

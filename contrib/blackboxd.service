@@ -6,20 +6,69 @@ After=local-fs.target
 [Service]
 Type=simple
 # Foreground: the daemon must not fork itself, so systemd can supervise it.
-# /run/blackbox (created by RuntimeDirectory) is where the control socket and
-# PID file go, and it is only writable because systemd makes it so.
 ExecStart=/usr/local/bin/blackboxd --config /etc/blackbox/config.toml
-RuntimeDirectory=blackbox
 Restart=on-failure
 RestartSec=1
 
-# BPF loading needs CAP_BPF/CAP_PERFMON (or root); PSI reads need nothing.
-# Drop privileges here once your deployment's capability set is worked out.
-User=root
-Group=root
-NoNewPrivileges=true
-ProtectSystem=full
-ProtectHome=true
+# A dedicated system user, not root. Create it first with
+# contrib/blackbox.sysusers.conf (systemd-sysusers). A static user rather than
+# DynamicUser=, so dumps keep one owner across restarts and `blackbox
+# dump`/`stop` are allowed for root and this user (SO_PEERCRED).
+User=blackbox
+Group=blackbox
+
+# Exactly what collection needs (Linux 5.8+; see docs/operations.md):
+#   CAP_BPF              create BPF maps, load programs
+#   CAP_PERFMON          tracing programs, raw tracepoints, kernel memory
+#                        reads and stack traces, tracepoint perf events
+#   CAP_DAC_READ_SEARCH  read tracefs (/sys/kernel/tracing is 0700 root on
+#                        most distributions): tracepoint ids and layouts
+#   CAP_SYSLOG           kernel symbol addresses in /proc/kallsyms, only for
+#                        [bpf].stacks; drop it if stacks are off
+# A missing one is named in `blackbox status` and the daemon keeps serving.
+# Many Debian/Ubuntu kernels want CAP_SYS_ADMIN for tracepoints while
+# kernel.perf_event_paranoid > 2 (their default); status then says so. Install
+# contrib/blackbox.sysctl.conf (level 2, the upstream default) or use
+# contrib/blackboxd-root.conf.
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH CAP_SYSLOG
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH CAP_SYSLOG
+NoNewPrivileges=yes
+# Kernels before 5.11 charge BPF maps to RLIMIT_MEMLOCK, and the service user
+# cannot raise it itself.
+LimitMEMLOCK=infinity
+
+# /run/blackbox (socket, PID file) and /var/lib/blackbox (dumps under
+# dumps/, the default [dump].dir) owned by the service user. 0755 so any
+# local user can reach the 0666 socket for `blackbox status`; dumps
+# themselves are 0600.
+RuntimeDirectory=blackbox
+RuntimeDirectoryMode=0755
+StateDirectory=blackbox
+StateDirectoryMode=0755
+
+# Sandbox. Everything is read-only except the two directories above: a
+# [dump].dir elsewhere needs ReadWritePaths=, and `blackbox dump -o PATH` can
+# only write where this user may (e.g. under /var/lib/blackbox).
+ProtectSystem=strict
+ProtectHome=yes
+# Not PrivateTmp: a `dump -o /tmp/x.json` would land in a private /tmp nobody
+# sees. Without it, /tmp is read-only here and that dump fails loudly instead.
+# Not ProtectKernelTunables: it hides /proc/kallsyms, so stack frames print ?.
+# Not ProtectKernelLogs: it drops CAP_SYSLOG from the bounding set.
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0022
 
 [Install]
 WantedBy=multi-user.target

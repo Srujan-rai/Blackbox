@@ -2,9 +2,34 @@
 
 ## Least privilege
 
-Loading and attaching the BPF program is the only privileged act. Run the
-daemon as root or with `CAP_BPF` + `CAP_PERFMON`. Reading PSI and generating
-reports need no capabilities.
+Loading and attaching the BPF program is the only privileged act. Reading
+PSI and generating reports need no capabilities.
+
+The systemd unit (`contrib/blackboxd.service`) runs the daemon as the
+unprivileged `blackbox` system user with only these capabilities, both
+ambient and as the bounding set, and `NoNewPrivileges=yes`:
+
+- `CAP_BPF` and `CAP_PERFMON`: load and attach the tracing programs (Linux
+  5.8+). `CAP_PERFMON` lets the programs read kernel memory, which is how
+  they read task fields; that is inherent to the job.
+- `CAP_DAC_READ_SEARCH`: read tracefs, which is `0700 root` on most
+  distributions. It allows reading any file, so the unit pairs it with
+  `ProtectSystem=strict` and `ProtectHome=yes`; the daemon itself only
+  reads tracefs, `/proc`, `/sys`, its config and the BPF object.
+- `CAP_SYSLOG`: see kernel symbol addresses for `[bpf].stacks`. Dumps
+  never contain those addresses (see below). Remove it when stacks are off.
+
+Compared with root the daemon cannot write outside `/run/blackbox` and
+`/var/lib/blackbox`, load modules, change ownership or permissions of other
+users' files, or use the network (`PrivateNetwork=yes`,
+`RestrictAddressFamilies=AF_UNIX`). Kernels before 5.8 have no `CAP_BPF`, so
+there the daemon must run as root (`contrib/blackboxd-root.conf`); and so it
+must on Debian and Ubuntu kernels whose `perf_event_paranoid` levels above
+2 accept only `CAP_SYS_ADMIN`, unless the level is lowered to the upstream
+default of 2 (`contrib/blackbox.sysctl.conf`). Level 2 still keeps
+unprivileged users from profiling the kernel. Missing
+capabilities are named in `blackbox status`; see
+[operations.md](operations.md#privileges).
 
 ## What is recorded
 
@@ -47,12 +72,16 @@ line-delimited JSON over a local Unix socket, one request per connection.
 
 - The default socket is mode `0666`, so any local user can run `blackbox status`.
   An explicit [private socket](operations.md#private-control-socket) uses mode `0600`.
-- `blackbox dump` and `blackbox stop` are restricted to the daemon's owner and
-  root via `SO_PEERCRED` (the kernel-reported peer identity, which cannot be
+- `blackbox dump` and `blackbox stop` are restricted to the daemon's owner
+  (the `blackbox` service user under the systemd unit, otherwise whoever
+  started it) and root via `SO_PEERCRED` (the kernel-reported peer identity, which cannot be
   spoofed). Set `[ipc].restrict_mutations = false` to open them to every
   local user.
 - Choosing a dump path with `-o` is always restricted to root or the daemon's
-  owner, because the daemon writes that file with its own privileges.
+  owner, because the daemon writes that file with its own privileges. Under
+  the systemd unit those are the service user's, inside a read-only file
+  system except `/run/blackbox` and `/var/lib/blackbox`, so even root cannot
+  use `-o` to make the daemon write elsewhere.
 - To restrict even `status`, pre-create `/run/blackbox` with a stricter mode.
   The daemon never loosens a directory it did not create.
 - Requests are capped at 8 KiB and must arrive in full within 2 s, and the

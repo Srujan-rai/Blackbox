@@ -507,9 +507,190 @@ def journal():
     print("Journal passed:", len(dump["events"]), "switches recovered after SIGKILL")
 
 
+CAP_DAC_READ_SEARCH, CAP_SYSLOG, CAP_PERFMON, CAP_BPF = 2, 34, 38, 39
+SERVICE_CAPS = (CAP_BPF, CAP_PERFMON, CAP_DAC_READ_SEARCH, CAP_SYSLOG)
+
+
+def as_user(uid, caps=()):
+    """preexec_fn: become `uid` keeping exactly `caps`, as systemd does
+    with User= and AmbientCapabilities= (no setpriv or capsh here)."""
+    def drop():
+        libc = ctypes.CDLL(None, use_errno=True)
+
+        def check(ret, what):
+            if ret != 0:
+                raise OSError(ctypes.get_errno(), what)
+
+        check(libc.prctl(8, 1, 0, 0, 0), "PR_SET_KEEPCAPS")
+        os.setgroups([])
+        os.setgid(uid)
+        os.setuid(uid)
+        mask = sum(1 << c for c in caps)
+        low, high = mask & 0xffffffff, mask >> 32
+        # _LINUX_CAPABILITY_VERSION_3 header, then two
+        # {effective, permitted, inheritable} words.
+        header = struct.pack("=Ii", 0x20080522, 0)
+        data = struct.pack("=6I", low, low, low, high, high, high)
+        check(libc.capset(header, data), "capset")
+        for cap in caps:
+            # PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE: kept across execve.
+            check(libc.prctl(47, 2, cap, 0, 0), f"ambient {cap}")
+    return drop
+
+
+def cap_eff(pid):
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("CapEff:"):
+            return int(line.split()[1], 16)
+    raise AssertionError("no CapEff")
+
+
+@contextmanager
+def service(uid, caps, config):
+    """blackboxd as the systemd unit runs it: a service user owning the
+    pre-created runtime and state directories."""
+    run = Path("/run/blackbox")
+    run.mkdir(mode=0o755, exist_ok=True)
+    os.chown(run, uid, uid)
+    state = Path("/tmp/state-%d" % uid)
+    state.mkdir(mode=0o755, exist_ok=True)
+    os.chown(state, uid, uid)
+    with subprocess.Popen(["blackboxd", "--config", config],
+                          preexec_fn=as_user(uid, caps)) as daemon:
+        try:
+            for _ in range(300):
+                assert daemon.poll() is None, "daemon exited"
+                if (run / "blackboxd.sock").exists():
+                    status = cli("status")
+                    if "starting up" not in status:
+                        break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("daemon startup timed out")
+            print(status)
+            assert cap_eff(daemon.pid) == sum(1 << c for c in caps), hex(cap_eff(daemon.pid))
+            assert os.stat(run / "blackboxd.sock").st_uid == uid
+            assert (run / "blackboxd.pid").read_text() == str(daemon.pid)
+            yield status
+            cli("stop")
+            assert daemon.wait(timeout=5) == 0
+        finally:
+            if daemon.poll() is None:
+                daemon.kill()
+            os.chown(run, 0, 0)
+
+
+def capabilities():
+    # The systemd unit's setup: uid 65534 with CAP_BPF, CAP_PERFMON,
+    # CAP_DAC_READ_SEARCH (tracefs) and CAP_SYSLOG (kernel symbols) only.
+    uid = 65534
+    # Most distributions mount tracefs 0700 root; so does the kernel default
+    # on some versions. Make it so, where tracefs allows it, to show that
+    # CAP_DAC_READ_SEARCH is what lets the service user resolve tracepoints.
+    tracefs = Path("/sys/kernel/tracing")
+    old_mode = tracefs.stat().st_mode & 0o777
+    try:
+        os.chmod(tracefs, 0o700)
+    except OSError as err:
+        print("cannot chmod tracefs:", err)
+    try:
+        capabilities_with(uid, tracefs.stat().st_mode & 0o777)
+    finally:
+        os.chmod(tracefs, old_mode)
+
+
+def sysctl(name, value=None):
+    path = Path(f"/proc/sys/kernel/{name}")
+    if value is not None:
+        path.write_text(str(value))
+    return int(path.read_text())
+
+
+def check_service_user(uid, config):
+    # Stacks use a raw tracepoint for switches and the tracefs-resolved
+    # tracepoints for fork/exec/exit, so this covers both kinds of attach,
+    # kernel memory reads and /proc/kallsyms.
+    with service(uid, SERVICE_CAPS, config) as status:
+        if "perf_event_open refused" in status:
+            # Debian/Ubuntu paranoid levels above 2 that predate CAP_PERFMON:
+            # the raw switch hook attaches, the rest is named as lost.
+            assert "bpf collection    attached" in status, status
+            assert "fork/exec/exit not recorded" in status, status
+            assert f"perf_event_paranoid is {sysctl('perf_event_paranoid')}" in status
+            return False
+        assert "bpf collection    attached" in status and "kernel stacks" in status
+        assert "runq latency    measured" in status
+        assert "warning" not in status, status
+        with subprocess.Popen(["/bin/busybox", "sleep", "0.2"]) as child:
+            assert child.wait(timeout=5) == 0
+        time.sleep(0.3)
+        # Root and the service user may dump; another user may not.
+        cli("dump")
+        dumps = sorted(Path(f"/tmp/state-{uid}/dumps").glob("blackbox-*.json"))
+        assert dumps and os.stat(dumps[0]).st_uid == uid
+        assert os.stat(dumps[0]).st_mode & 0o777 == 0o600
+        trace = json.loads(dumps[0].read_text())
+        assert any(e["next_pid"] == child.pid for e in trace["events"])
+        kinds = {e["kind"] for e in trace["lifecycle"]
+                 if child.pid in (e["pid"], e.get("peer_pid"))}
+        assert kinds == {"fork", "exec", "exit"}, kinds
+        frames = [f for s in trace["stacks"] for f in s["frames"]]
+        assert any("nanosleep" in f for f in frames), frames[:40]
+        own = subprocess.run(["blackbox", "dump"], preexec_fn=as_user(uid),
+                             capture_output=True, text=True, timeout=15)
+        assert own.returncode == 0, own
+        other = subprocess.run(["blackbox", "dump"], preexec_fn=as_user(65533),
+                               capture_output=True, text=True, timeout=15)
+        assert other.returncode != 0, other
+        assert "permission denied" in other.stdout + other.stderr, other
+        assert "running" in subprocess.check_output(["blackbox", "status"], text=True,
+                                                     preexec_fn=as_user(65533), timeout=15)
+        print("Service user dump:", dumps[0], len(trace["events"]), "switches")
+    return True
+
+
+def capabilities_with(uid, tracefs_mode):
+    paranoid = sysctl("perf_event_paranoid")
+    print("tracefs mode", oct(tracefs_mode), "perf_event_paranoid", paranoid,
+          "kptr_restrict", sysctl("kptr_restrict"))
+    config = Path("/tmp/caps.toml")
+    config.write_text(f'[dump]\ndir = "/tmp/state-{uid}/dumps"\n[bpf]\nstacks = true\n')
+    if not check_service_user(uid, config):
+        # The documented way out on such kernels.
+        print("perf_event_paranoid", paranoid, "refuses CAP_PERFMON here; retrying at 2")
+        sysctl("perf_event_paranoid", 2)
+        assert check_service_user(uid, config)
+
+    # Without CAP_SYSLOG, stacks would record but not be named; without
+    # CAP_DAC_READ_SEARCH a 0700 tracefs stops every tracepoint attach.
+    # kallsyms_show_value(): addresses need CAP_SYSLOG unless kptr_restrict
+    # is 0 and perf_event_paranoid allows kernel profiling.
+    hidden = sysctl("kptr_restrict") > 0 or sysctl("perf_event_paranoid") > 1
+    with service(uid, (CAP_BPF, CAP_PERFMON), config) as status:
+        assert ("CAP_SYSLOG missing" in status) == hidden, (hidden, status)
+        if tracefs_mode & 0o005 != 0o005:
+            # The raw switch hook still attaches; status names what is lost.
+            assert "tracefs unreadable" in status and "fork/exec/exit" in status, status
+    config.write_text(f'[dump]\ndir = "/tmp/state-{uid}/dumps"\n')
+    if tracefs_mode & 0o005 != 0o005:
+        with service(uid, (CAP_BPF, CAP_PERFMON), config) as status:
+            assert "NOT attached" in status, status
+            assert "CAP_DAC_READ_SEARCH missing" in status, status
+
+    # No capabilities at all: degraded, still serving status and dumps.
+    with service(uid, (), config) as status:
+        assert "bpf collection    NOT attached" in status
+        assert "CAP_BPF missing" in status and "CAP_PERFMON missing" in status, status
+        cli("dump", "-o", "/tmp/caps-none.json")
+        assert json.loads(Path("/tmp/caps-none.json").read_text())["events"] == []
+    sysctl("perf_event_paranoid", paranoid)
+    print("Capabilities passed")
+
+
 smoke()
 if mode == "smoke":
     journal()
+    capabilities()
     irq_time()
     block_io()
     stacks()

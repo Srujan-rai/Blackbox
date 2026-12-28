@@ -10,6 +10,7 @@
 //! the daemon.
 
 pub mod blockio;
+pub mod caps;
 pub mod config;
 pub mod dump;
 pub mod event;

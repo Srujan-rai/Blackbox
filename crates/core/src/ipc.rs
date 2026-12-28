@@ -52,6 +52,10 @@ pub struct StatusInfo {
     /// fields.
     #[serde(default)]
     pub bpf_error: Option<String>,
+    /// Missing privileges that make part of collection worse without
+    /// stopping it, e.g. no `CAP_SYSLOG` with `[bpf].stacks` on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub privilege_warnings: Vec<String>,
     /// The pid filter applied at load, if any. Empty means machine-wide
     /// tracing. `#[serde(default)]` so a new CLI parses a status reply from an
     /// older daemon that does not have the field.
@@ -187,6 +191,7 @@ mod tests {
                 config_path: "/etc/blackbox/config.toml".into(),
                 bpf_attached: true,
                 bpf_error: None,
+                privilege_warnings: Vec::new(),
                 filter_pids: vec![42, 43],
                 filter_tgids: Box::default(),
                 runq_measured: false,

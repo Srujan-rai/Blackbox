@@ -71,7 +71,7 @@ each one on and off.
 |---|---|
 | Optional on-disk rolling journal with a fixed disk budget, written outside the runtime lock, so history survives a daemon crash or restart. Done: opt-in `[journal]`, CRC-framed segments with a byte budget, its own thread, `blackbox recover` rebuilds a dump from the files alone; torn writes, corrupt frames, a full disk, symlinks and boot changes unit-tested, `kill -9` plus recovery and a full tmpfs tested in the kernel VMs | L |
 | Control socket that serves clients concurrently. Done: a thread per connection, 32 in all and 4 per unprivileged user, dumps serialised, bounded wait on shutdown | S/M |
-| Run under systemd with `CAP_BPF` and `CAP_PERFMON` instead of root | M |
+| Run under systemd with `CAP_BPF` and `CAP_PERFMON` instead of root. Done: `contrib/blackboxd.service` runs as the `blackbox` user with `CAP_BPF`, `CAP_PERFMON`, `CAP_DAC_READ_SEARCH` (tracefs) and `CAP_SYSLOG` (stack symbols); missing capabilities are named in `blackbox status`; tested on all four kernels as an unprivileged uid. Debian 6.1 and Ubuntu 5.15/6.8 also need `kernel.perf_event_paranoid = 2` (`contrib/blackbox.sysctl.conf`) | M |
 
 Done when: a killed daemon's last window can be recovered, and an interrupted
 write, a full disk and a reboot are all tested.
