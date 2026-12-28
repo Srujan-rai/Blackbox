@@ -19,7 +19,10 @@ pub enum Response {
     Error(String),
 }
 
+/// Every field defaults when absent, so a reply from an older 1.x daemon
+/// still parses in a newer CLI (docs/compatibility.md).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusInfo {
     pub running: bool,
     pub pid: Option<u32>,
@@ -222,6 +225,18 @@ fn is_zero_u64(n: &u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_reply_with_only_the_first_fields_still_parses() {
+        // A 0.3 daemon's reply lacks everything added since; a 1.x CLI
+        // must still read it.
+        let old = r#"{"Status":{"running":true,"events_recorded":5}}"#;
+        let Response::Status(s) = serde_json::from_str::<Response>(old).unwrap() else {
+            panic!("not a status reply");
+        };
+        assert_eq!(s.events_recorded, 5);
+        assert!(s.hook.is_none() && s.metrics.is_none() && s.journal.is_none());
+    }
 
     #[test]
     fn status_round_trips_through_json() {
