@@ -57,7 +57,7 @@ and worker restarts keep their history.
 
 | Item | Effort |
 |---|---|
-| Off-CPU kernel stacks on blocking switch-out, symbolised at dump time | M |
+| Off-CPU kernel stacks on blocking switch-out, symbolised at dump time. Done: opt-in `[bpf].stacks`, 24 frames, deduplicated, no raw addresses in dumps, tested on all four kernels | M |
 | Block I/O latency by device and operation, alongside the `psi_io` trigger | L |
 | IRQ and softirq time per CPU | S/M |
 

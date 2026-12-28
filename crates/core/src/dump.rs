@@ -74,6 +74,18 @@ pub struct DumpEvent {
     pub prev_cgroup: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub next_cgroup: u64,
+    /// The outgoing task's kernel stack when it blocked; an ID in
+    /// [`Dump::stacks`]. Omitted when 0 (none captured).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prev_stack: u32,
+}
+
+/// A kernel stack of a blocked task, innermost frame first, as
+/// `function+0xoffset`. `?` marks a frame with no symbol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelStack {
+    pub id: u32,
+    pub frames: Vec<String>,
 }
 
 pub(crate) fn is_zero(v: &u32) -> bool {
@@ -111,6 +123,7 @@ impl From<&SchedSwitch> for DumpEvent {
             next_tgid: ev.next_tgid,
             prev_cgroup: ev.prev_cgroup,
             next_cgroup: ev.next_cgroup,
+            prev_stack: ev.prev_stack,
         }
     }
 }
@@ -219,6 +232,12 @@ pub struct Dump {
     /// switch; the other side reads 0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filter_cgroups: Vec<String>,
+    /// True when blocking switch-outs carry kernel stacks (`[bpf].stacks`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stacks_recorded: bool,
+    /// Every stack the events reference, sorted by ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stacks: Vec<KernelStack>,
 }
 
 /// Host facts worth having next to every dump, since a trace without them is
@@ -289,9 +308,10 @@ impl Dump {
     /// Pair switch-outs and switch-ins by task, independently of CPU slices.
     /// The last switch-in often ends the window and has no positive-duration
     /// CPU slice. Its wait (including one that fired a trigger) is still real.
+    /// Off-CPU gaps, each with the switch-out that started it, if seen.
     pub(crate) fn gaps_with_state(
         &self,
-    ) -> impl Iterator<Item = (crate::oncpu::TaskGap<&str>, Option<i64>)> {
+    ) -> impl Iterator<Item = (crate::oncpu::TaskGap<&str>, Option<&DumpEvent>)> {
         let mut off_cpu = std::collections::HashMap::new();
         let mut lifecycle = self.lifecycle.iter().peekable();
         self.events.iter().flat_map(move |ev| {
@@ -321,7 +341,7 @@ impl Dump {
                 ev.ts_ns,
                 wait,
             )
-            .map(move |gap| (gap, previous.map(|e| e.prev_state)))
+            .map(move |gap| (gap, previous))
         })
     }
 
@@ -397,6 +417,24 @@ impl Dump {
         } else if !self.filter_cgroups.is_empty() {
             return Err("cgroup scope requires schema 5".into());
         }
+        if self.stacks_recorded {
+            if self.stacks.iter().any(|s| s.id == 0)
+                || self.stacks.windows(2).any(|w| w[1].id <= w[0].id)
+            {
+                return Err("stacks must have distinct nonzero IDs, sorted".into());
+            }
+            if self.events.iter().any(|e| {
+                e.prev_stack != 0
+                    && self
+                        .stacks
+                        .binary_search_by_key(&e.prev_stack, |s| s.id)
+                        .is_err()
+            }) {
+                return Err("event references a stack the dump does not carry".into());
+            }
+        } else if !self.stacks.is_empty() || self.events.iter().any(|e| e.prev_stack != 0) {
+            return Err("stacks present but stacks_recorded is not set".into());
+        }
         if self.cgroups_recorded {
             if self.cgroups.iter().any(|c| c.id == 0)
                 || self.cgroups.windows(2).any(|w| w[1].id <= w[0].id)
@@ -469,6 +507,8 @@ impl Dump {
             cgroups_recorded: false,
             cgroups: Vec::new(),
             filter_cgroups: Vec::new(),
+            stacks_recorded: false,
+            stacks: Vec::new(),
         }
     }
 
@@ -476,6 +516,12 @@ impl Dump {
     pub fn cgroup_path(&self, id: u64) -> Option<&str> {
         let i = self.cgroups.binary_search_by_key(&id, |c| c.id).ok()?;
         self.cgroups[i].path.as_deref()
+    }
+
+    /// The frames of stack `id`, if the dump carries it.
+    pub fn stack(&self, id: u32) -> Option<&[String]> {
+        let i = self.stacks.binary_search_by_key(&id, |s| s.id).ok()?;
+        Some(&self.stacks[i].frames)
     }
 
     /// Every distinct nonzero cgroup ID in the events, sorted.
@@ -510,6 +556,7 @@ mod tests {
             next_tgid: 0,
             prev_cgroup: 0,
             next_cgroup: 0,
+            prev_stack: 0,
         }
     }
 

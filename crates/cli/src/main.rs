@@ -266,6 +266,15 @@ fn print_status(info: StatusInfo) {
         if info.cgroups {
             println!("  cgroups         recorded for both tasks of every switch");
         }
+        if info.stacks {
+            println!("  kernel stacks   recorded when a task blocks");
+            if info.stacks_dropped > 0 {
+                println!(
+                    "                  {} not kept: stack table full",
+                    info.stacks_dropped
+                );
+            }
+        }
     } else {
         println!("bpf collection    NOT attached");
         match &info.bpf_error {

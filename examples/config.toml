@@ -81,6 +81,11 @@ timestamped_names = true
 # The environment is never read.
 # cmdlines = false
 
+# Record the kernel stack (24 frames) of every task that blocks, so the
+# report can rank blocked time by where tasks slept. Costs a stack walk per
+# blocking switch. Not combinable with filter_pids.
+# stacks = false
+
 [ipc]
 # Whether `blackbox dump` and `blackbox stop` require the daemon's owner or
 # root. Access is checked per request via SO_PEERCRED on the control socket

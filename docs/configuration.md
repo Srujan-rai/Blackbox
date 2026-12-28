@@ -40,6 +40,7 @@ timestamped_names = true
 # cgroups      = false         # record each task's cgroup v2 at every switch
 # filter_cgroups = ["/system.slice/nginx.service"]  # or only these cgroups
 # cmdlines     = false         # keep exec arguments (may contain secrets)
+# stacks       = false         # kernel stack of every task that blocks
 
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
@@ -188,12 +189,39 @@ filter_cgroups = ["/system.slice/nginx.service", "/kubepods.slice"]
 
 Set `[bpf].cmdlines = true` to keep each exec's arguments, up to 248 bytes,
 so the report shows `exec: /usr/bin/rsync (pid 4121): rsync -a /data
-/backup` instead of only the path, which is cut at 15 characters. Longer command lines end with `...`.
+/backup` instead of only the path, which is cut at 15 characters. Longer
+command lines end with `...`.
 It costs one user-memory read per exec and works with every filter.
 
 It is off by default because arguments can contain passwords and tokens,
 and dumps keep them. Read [what is recorded](security.md#what-is-recorded)
 before enabling it.
+
+## Kernel stacks
+
+Set `[bpf].stacks = true` to record the kernel stack (up to 24 frames) of
+every task that blocks, at the moment it leaves the CPU. The report then
+answers "blocked on what": a `blocked time by kernel stack` table ranks
+stacks by total blocked time, with the sleep count and the task that
+blocked there most, skipping the scheduler's own frames:
+
+```text
+       2.41s  318 sleeps, mostly pid 9120 postgres and 3 other tasks
+              io_schedule+0x46
+              folio_wait_bit_common+0x13d
+              filemap_fault+0x5c2
+```
+
+Preempted tasks get no stack: they were not waiting for anything. Each
+distinct stack is stored once (up to 16,384 live stacks); events keep a
+4-byte ID. Addresses are turned into `function+0xoffset` from
+`/proc/kallsyms` when a dump is written, and dumps never contain raw
+kernel addresses. If symbols are hidden from the daemon, frames read `?`.
+
+It uses the process hooks, so it works machine-wide, with `filter_tgids`
+or with `filter_cgroups`, not with `filter_pids`. Its cost is a stack walk
+per blocking switch; measure with `STACKS=1 scripts/bench.sh` before
+enabling it on a busy host.
 
 ## PID filter
 

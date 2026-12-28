@@ -29,6 +29,12 @@ VM tests check that an environment variable set for the child never
 appears in the dump. Cgroup paths (`[bpf].cgroups`) are recorded as they
 appear in the cgroup2 hierarchy and can include unit or container names.
 
+With `[bpf].stacks` dumps hold kernel function names and offsets from the
+stacks of blocked tasks. They never hold raw kernel addresses, which would
+reveal the randomized kernel base (KASLR) to anyone who can read a dump:
+addresses are resolved when the dump is written, and an address with no
+symbol is written as `?`.
+
 ## No network
 
 The daemon neither listens on nor dials a network socket. It speaks

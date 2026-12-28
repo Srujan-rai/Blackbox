@@ -1,4 +1,5 @@
 use blackbox_core::config::{Config, DumpConfig};
+use blackbox_core::dump::KernelStack;
 use blackbox_core::dump::{Dump, DumpEvent, HostSnapshot, OverheadInfo, TriggerInfo};
 use blackbox_core::event::SchedSwitch;
 use blackbox_core::history::HistoryRing;
@@ -6,6 +7,7 @@ use blackbox_core::latency::{LatencyFired, LatencyMonitor};
 use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRing};
 use blackbox_core::oom::{OomFired, OomMonitor};
 use blackbox_core::psi::{PressureMonitor, PsiSnapshot, TriggerFired};
+use blackbox_core::stacks::{StackTable, Symbols};
 use blackbox_core::{collect as collect_host, uptime_ns};
 use nix::time::{clock_gettime, ClockId};
 use std::fs::{self, OpenOptions};
@@ -48,6 +50,10 @@ pub struct Runtime {
     bpf_error: Option<String>,
     runq_measured: bool,
     missing_cgroups: Vec<String>,
+    stacks: StackTable,
+    /// Event time of the last stack-table compaction, so a table whose live
+    /// stacks alone fill it is not rescanned on every new stack.
+    stacks_compacted_ns: Option<u64>,
 }
 
 /// Everything a dump needs, copied out of the runtime under its lock.
@@ -66,6 +72,9 @@ pub struct Capture {
     cgroups: bool,
     filter_cgroups: Vec<String>,
     max_duration_ns: u64,
+    stacks_recorded: bool,
+    /// Raw frames of every stack the captured events reference.
+    stacks: Vec<(u32, Box<[u64]>)>,
     events: Vec<SchedSwitch>,
     lifecycle: Vec<LifecycleEvent>,
     events_evicted: u64,
@@ -134,6 +143,10 @@ impl Capture {
             overhead.events_evicted > 0 || overhead.lifecycle_evicted > 0,
         );
         dump.runq_measured = self.runq_measured;
+        if self.stacks_recorded {
+            dump.stacks_recorded = true;
+            dump.stacks = symbolize(&self.stacks, &dump.events);
+        }
         dump.cgroups_recorded = self.cgroups;
         dump.filter_pids = self.filter_pids;
         if !self.filter_tgids.is_empty() {
@@ -146,6 +159,30 @@ impl Capture {
         }
         dump
     }
+}
+
+/// Name the frames of every stack `events` reference, from `/proc/kallsyms`.
+/// Unreadable or restricted symbols give `?` frames: a dump never carries a
+/// raw kernel address.
+fn symbolize(raw: &[(u32, Box<[u64]>)], events: &[DumpEvent]) -> Vec<KernelStack> {
+    let used: std::collections::BTreeSet<u32> = events
+        .iter()
+        .map(|e| e.prev_stack)
+        .filter(|&id| id != 0)
+        .collect();
+    if used.is_empty() {
+        return Vec::new();
+    }
+    let symbols = fs::read_to_string("/proc/kallsyms")
+        .map(|text| Symbols::parse(&text))
+        .unwrap_or_default();
+    raw.iter()
+        .filter(|(id, _)| used.contains(id))
+        .map(|(id, frames)| KernelStack {
+            id: *id,
+            frames: symbols.resolve_stack(frames),
+        })
+        .collect()
 }
 
 /// `CLOCK_MONOTONIC` in nanoseconds: the clock `bpf_ktime_get_ns()` stamps
@@ -196,6 +233,8 @@ impl Runtime {
             bpf_error: None,
             runq_measured: false,
             missing_cgroups: Vec::new(),
+            stacks: StackTable::default(),
+            stacks_compacted_ns: None,
         }
     }
 
@@ -206,6 +245,36 @@ impl Runtime {
     /// Fold one `oom_kill` counter reading in; `Some` means a new kill happened.
     pub fn observe_oom(&mut self, total: u64) -> Option<OomFired> {
         self.oom.observe(total)
+    }
+
+    /// Like [`Self::record_switch`], with the outgoing task's kernel stack.
+    pub fn record_switch_with_stack(&mut self, event: SchedSwitch, frames: &[u64]) {
+        if self.stacks.is_full() && !frames.is_empty() {
+            self.compact_stacks(event.ts_ns);
+        }
+        let id = self.stacks.intern(frames);
+        self.record_switch(event.with_stack(id));
+    }
+
+    /// Free stacks no event in the window references. At most once per
+    /// second of event time: when the live stacks alone fill the table, new
+    /// ones are counted as dropped instead of rescanning history each time.
+    fn compact_stacks(&mut self, now_ns: u64) {
+        if self
+            .stacks_compacted_ns
+            .is_some_and(|last| now_ns.saturating_sub(last) < 1_000_000_000)
+        {
+            return;
+        }
+        self.stacks_compacted_ns = Some(now_ns);
+        let live: std::collections::HashSet<u32> =
+            self.history.iter().map(|e| e.prev_stack).collect();
+        self.stacks.retain(|id| live.contains(&id));
+    }
+
+    /// Stacks not recorded because the table was full of live ones.
+    pub fn stacks_dropped(&self) -> u64 {
+        self.stacks.dropped
     }
 
     /// Add one switch to the history window and the latency sample.
@@ -350,6 +419,8 @@ impl Runtime {
             cgroups: self.config.bpf.records_cgroups(),
             filter_cgroups: self.config.bpf.filter_cgroups.clone(),
             max_duration_ns: self.history.max_duration_ns(),
+            stacks_recorded: self.config.bpf.stacks,
+            stacks: self.captured_stacks(),
             trigger: TriggerInfo {
                 reason: trigger_reason.to_string(),
                 detail: trigger_detail.unwrap_or("").to_string(),
@@ -365,6 +436,22 @@ impl Runtime {
             clock_offset_ns,
             runq_measured: self.runq_measured,
         }
+    }
+
+    /// Frames of every stack the history references, copied for a capture.
+    fn captured_stacks(&self) -> Vec<(u32, Box<[u64]>)> {
+        if self.stacks.is_empty() {
+            return Vec::new();
+        }
+        let used: std::collections::BTreeSet<u32> = self
+            .history
+            .iter()
+            .map(|e| e.prev_stack)
+            .filter(|&id| id != 0)
+            .collect();
+        used.into_iter()
+            .filter_map(|id| Some((id, self.stacks.get(id)?.into())))
+            .collect()
     }
 
     pub fn build_dump(&self, trigger_reason: &str, trigger_detail: Option<&str>) -> Dump {
@@ -855,6 +942,36 @@ mod tests {
         assert!(target.exists());
         // Explicit dumps still count as triggers for the status readout.
         assert_eq!(rt.last_trigger_reason().as_deref(), Some("manual"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stacks_are_interned_and_only_referenced_ones_dumped() {
+        let dir = scratch("stacks");
+        let mut config = Config::default();
+        config.bpf.stacks = true;
+        config.dump.dir = dir.clone();
+        let mut rt = Runtime::new(
+            HistoryRing::new(2, 1000),
+            PressureMonitor::new(vec![]),
+            config,
+        );
+        let sw = |ts| SchedSwitch::new(ts, 0, 1, 2, 1, b"a", b"b");
+        rt.record_switch_with_stack(sw(1), &[0xffff_ffff_8100_0010]);
+        rt.record_switch_with_stack(sw(2), &[0xffff_ffff_8100_0020]);
+        rt.record_switch_with_stack(sw(3), &[0xffff_ffff_8100_0020]);
+        // The first event (and its stack) fell out of the 2-event window.
+        let dump = rt.build_dump("manual", None);
+        assert!(dump.stacks_recorded);
+        assert_eq!(dump.stacks.len(), 1);
+        assert_eq!(
+            dump.events.iter().map(|e| e.prev_stack).collect::<Vec<_>>(),
+            [2, 2]
+        );
+        dump.validate().unwrap();
+        // Never a raw address, whatever /proc/kallsyms allows.
+        let json = serde_json::to_string(&dump).unwrap();
+        assert!(!json.contains("ffffffff81"), "{json}");
         let _ = fs::remove_dir_all(&dir);
     }
 

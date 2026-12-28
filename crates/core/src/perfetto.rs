@@ -338,6 +338,7 @@ mod tests {
             next_tgid: 0,
             prev_cgroup: 0,
             next_cgroup: 0,
+            prev_stack: 0,
         }
     }
 

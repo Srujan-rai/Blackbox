@@ -62,7 +62,7 @@ pub fn read_drops(drops: &PerCpuArray<MapData, u64>) -> (u64, u64) {
 /// long as they want events (the collector thread holds it for its whole
 /// lifetime, which makes shutdown = detach).
 pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
-    load_scoped(bpf_obj, filter_pids, &[], CgroupMode::Off, false)
+    load_scoped(bpf_obj, filter_pids, &[], CgroupMode::Off, false, false)
 }
 
 /// How the process hooks treat cgroups.
@@ -111,6 +111,7 @@ pub(crate) fn load_scoped(
     filter_tgids: &[u32],
     cgroups: CgroupMode,
     cmdlines: bool,
+    stacks: bool,
 ) -> Result<Loaded> {
     let mut ebpf =
         aya::Ebpf::load_file(bpf_obj).with_context(|| format!("loading {}", bpf_obj.display()))?;
@@ -132,7 +133,7 @@ pub(crate) fn load_scoped(
     // between attach and map-write would otherwise let a handful of unfiltered
     // records into the trace.
     let has_runq_map = ebpf.map("RUNQ").is_some();
-    let process = !filter_tgids.is_empty() || cgroups != CgroupMode::Off;
+    let process = !filter_tgids.is_empty() || cgroups != CgroupMode::Off || stacks;
     if process {
         // Never silently broaden a requested scope with an older object.
         let mode = ebpf
@@ -161,6 +162,12 @@ pub(crate) fn load_scoped(
             set_cgroup_filter(&mut ebpf, &[], ids, 1)?;
         }
         configure_filter(&mut ebpf, filter_tgids)?;
+        if stacks {
+            let map = ebpf
+                .map_mut("STACKS_ON")
+                .context("bpf.stacks requires a newer BPF object")?;
+            Array::<_, u32>::try_from(map)?.set(0, 1, 0)?;
+        }
         let switches = raw_program(&mut ebpf, layout.switch_program)?;
         switches.attach("sched_switch")?;
     } else {
