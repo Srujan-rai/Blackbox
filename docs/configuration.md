@@ -110,9 +110,10 @@ the report first.
 
 ## History window
 
-The retained trace is `min(max_events / event_rate, max_seconds)` wide. At
-500k switches/s the default cap holds only ~0.5 s, which is exactly when you
-need the trace most. Raise `max_events` (memory grows at 88 B per switch) or
+The retained trace is `min(max_events / event_rate, max_seconds)` wide. The
+default 250k events hold 5 s at 50k switches/s but only 0.5 s at 500k/s, and
+the rate climbs exactly when you need the trace most. `switch history` in
+`blackbox status` shows the span you actually get. Raise `max_events` (memory grows at 88 B per switch) or
 cut ingest with `filter_pids`; `max_seconds` only widens already-quiet
 windows.
 
