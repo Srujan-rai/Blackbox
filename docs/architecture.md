@@ -50,12 +50,20 @@ There is no on-disk history, and a crash loses the window.
 
 ## Threads
 
-`blackboxd` runs three threads sharing one `Runtime` behind a `std::sync::Mutex`.
+`blackboxd` runs three long-lived threads sharing one `Runtime` behind a
+`std::sync::Mutex`, plus one short-lived thread per control connection.
 
-1. **IPC thread** (main) — accepts one connection at a time, reads one
-   line-delimited JSON request, sends one response, closes. Requests are rare
-   (a human typing `status` or `dump`), so a connection table would be pure
-   overhead and a crashed client could otherwise leave daemon state behind.
+1. **IPC thread** (main) — accepts connections and hands each to its own
+   thread, which reads one line-delimited JSON request, sends one response
+   and closes, so a slow or silent client cannot hold up anyone else.
+   Admission is bounded: 32 connections in all and 4 per unprivileged uid
+   (from `SO_PEERCRED`); root and the daemon owner are only bound by the
+   total. A refused client is told it is busy, on one of at most 8 refusal
+   threads (its request is read first, since closing a Unix socket with
+   unread data resets it). Dumps are serialised by a gate in
+   `collect::dump_now`, separate from the runtime lock, so concurrent
+   requests cannot multiply memory. On shutdown the daemon waits up to 30 s
+   for connections still running, so a dump in progress finishes.
 2. **Collector thread** — waits on both ring buffers with a bounded timeout
    (one `poll(2)` on two fds), drains each batch, decodes every record with
    `SchedSwitch::from_bytes` / `LifecycleRecord::from_bytes`, and pushes into

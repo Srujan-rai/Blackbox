@@ -57,6 +57,9 @@ pub fn lock_runtime(runtime: &SharedRuntime) -> MutexGuard<'_, Runtime> {
     runtime.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Serialises dumps; see [`dump_now`].
+static DUMP_GATE: Mutex<()> = Mutex::new(());
+
 /// Take a dump without holding the runtime lock while it is written.
 ///
 /// Three phases: copy the window out under the lock (cheap), build and write
@@ -70,6 +73,11 @@ pub fn dump_now(
     detail: Option<&str>,
     requested: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
+    // One dump at a time. Control connections are served concurrently, and
+    // each dump copies the whole window: several at once would multiply the
+    // daemon's memory exactly when the machine is short of it. This is not
+    // the runtime lock, so recording continues while a dump waits here.
+    let _one_at_a_time = DUMP_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let (capture, dump_cfg) = {
         let mut rt = lock_runtime(runtime);
         rt.expire_history();

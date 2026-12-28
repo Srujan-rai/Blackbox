@@ -58,9 +58,11 @@ line-delimited JSON over a local Unix socket, one request per connection.
 - Requests are capped at 8 KiB and must arrive in full within 2 s, and the
   response write has the same timeout. A client that sends an endless line or
   trickles bytes is dropped instead of growing memory or holding the control
-  thread. Requests are still served one at a time, so a local user who keeps
-  reconnecting can delay other clients by up to 2 s per connection; this does
-  not affect recording, which runs on its own threads.
+  thread. Each connection is served on its own thread, and an unprivileged
+  user may hold at most 4 connections (32 in all), so a user who floods the
+  socket is refused with a "busy" error without delaying anyone else.
+  Root and the daemon owner are not limited per user, so such a flood
+  cannot lock them out. Dumps run one at a time.
 
 ## Names in reports are untrusted
 
