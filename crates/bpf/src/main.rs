@@ -25,6 +25,7 @@
 #![no_main]
 
 mod block;
+mod irq;
 mod process;
 
 use aya_ebpf::helpers::gen::bpf_ktime_get_ns;
@@ -273,6 +274,10 @@ observe!(sched_process_exec, on_process_exec);
 observe!(sched_process_exit, on_process_exit);
 observe!(block_rq_issue, block::on_issue);
 observe!(block_rq_complete, block::on_complete);
+observe!(irq_handler_entry, irq::on_irq_entry);
+observe!(irq_handler_exit, irq::on_irq_exit);
+observe!(softirq_entry, irq::on_softirq_entry);
+observe!(softirq_exit, irq::on_softirq_exit);
 
 #[inline(always)]
 fn on_switch(ctx: TracePointContext) {

@@ -255,6 +255,16 @@ The same discipline applies to the second record, `Lifecycle`
   latency above) — only `pid` is read, at the offset the daemon parses from
   `sched_wakeup`'s `format` into `WAKEUP_LAYOUT` (default 24, after an inline
   `comm[16]`), for the same reason as fork.
+- `irq_handler_entry`/`_exit` and `softirq_entry`/`_exit` (`[bpf].irq`, in
+  `crates/bpf/src/irq.rs`): no record is emitted. Entry stores
+  `bpf_ktime_get_ns()` in the per-CPU `IRQ_START` (slot 0 handlers, 1
+  softirqs); exit adds the difference to the per-CPU `IRQ_TIME` (slot 0
+  handlers, `1 + vec` each softirq) and a handler's time is added to an
+  interrupted softirq's start so it is not counted twice. Only `vec` (u32
+  at 8 in `softirq_exit`, all tested kernels) is read. The collector reads
+  the map every 250 ms (`IRQ_SAMPLE`); the first read is a baseline and
+  each later one becomes an `irq::IrqSample` of differences. Attaching is
+  best-effort.
 - `block_rq_issue` / `block_rq_complete` (`[bpf].block_io`, in
   `crates/bpf/src/block.rs`): issue stores `bpf_ktime_get_ns()` in the
   `BLOCK_INFLIGHT` LRU map keyed by `(dev, sector)`; completion takes it and

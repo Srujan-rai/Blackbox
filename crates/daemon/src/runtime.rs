@@ -4,6 +4,7 @@ use blackbox_core::dump::KernelStack;
 use blackbox_core::dump::{Dump, DumpEvent, HostSnapshot, OverheadInfo, TriggerInfo};
 use blackbox_core::event::SchedSwitch;
 use blackbox_core::history::HistoryRing;
+use blackbox_core::irq::{IrqRing, IrqSample};
 use blackbox_core::latency::{LatencyFired, LatencyMonitor};
 use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRing};
 use blackbox_core::oom::{OomFired, OomMonitor};
@@ -55,6 +56,8 @@ pub struct Runtime {
     block_io_kernel_drops: u64,
     /// True once the block I/O programs attached.
     block_io_active: bool,
+    irq: IrqRing,
+    irq_active: bool,
     stacks: StackTable,
     /// Event time of the last stack-table compaction, so a table whose live
     /// stacks alone fill it is not rescanned on every new stack.
@@ -77,6 +80,8 @@ pub struct Capture {
     cgroups: bool,
     filter_cgroups: Vec<String>,
     max_duration_ns: u64,
+    irq_recorded: bool,
+    irq: Vec<IrqSample>,
     block_io_recorded: bool,
     block_io: Vec<BlockIoEvent>,
     block_io_evicted: u64,
@@ -159,6 +164,10 @@ impl Capture {
             overhead.events_evicted > 0 || overhead.lifecycle_evicted > 0,
         );
         dump.runq_measured = self.runq_measured;
+        if self.irq_recorded {
+            dump.irq_recorded = true;
+            dump.irq = self.irq.into_iter().filter(|s| s.ts_ns >= cutoff).collect();
+        }
         if self.block_io_recorded {
             dump.block_io_recorded = true;
             dump.block_devices = crate::blockdev::names(block_io.iter().map(|e| e.dev));
@@ -180,6 +189,11 @@ impl Capture {
         }
         dump
     }
+}
+
+/// `CLOCK_MONOTONIC` now, in ns (0 if unreadable), for the collector.
+pub fn monotonic_now() -> u64 {
+    monotonic_ns().unwrap_or(0)
 }
 
 /// Name the frames of every stack `events` reference, from `/proc/kallsyms`.
@@ -238,6 +252,7 @@ impl Runtime {
         // are generous in practice while keeping the window identical.
         let lifecycle = LifecycleRing::new(config.history.max_events, config.history.max_seconds);
         let block_io = BlockIoRing::new(config.history.max_events, config.history.max_seconds);
+        let max_seconds = config.history.max_seconds;
         Self {
             history,
             lifecycle,
@@ -258,6 +273,8 @@ impl Runtime {
             block_io,
             block_io_kernel_drops: 0,
             block_io_active: false,
+            irq: IrqRing::new(max_seconds),
+            irq_active: false,
             stacks: StackTable::default(),
             stacks_compacted_ns: None,
         }
@@ -278,6 +295,18 @@ impl Runtime {
 
     pub fn block_io_active(&self) -> bool {
         self.block_io_active
+    }
+
+    pub fn set_irq_active(&mut self, active: bool) {
+        self.irq_active = active;
+    }
+
+    pub fn irq_active(&self) -> bool {
+        self.irq_active
+    }
+
+    pub fn record_irq(&mut self, sample: IrqSample) {
+        self.irq.push(sample);
     }
 
     pub fn record_block_io(&mut self, event: BlockIoEvent) {
@@ -327,6 +356,7 @@ impl Runtime {
             self.history.evict_before(cutoff);
             self.lifecycle.evict_before(cutoff);
             self.block_io.evict_before(cutoff);
+            self.irq.evict_before(cutoff);
         }
     }
 
@@ -462,6 +492,8 @@ impl Runtime {
             stacks: self.captured_stacks(),
             // Stays set if the collector later stops: what was recorded
             // until then is still a block I/O recording.
+            irq_recorded: self.irq_active,
+            irq: self.irq.iter().cloned().collect(),
             block_io_recorded: self.block_io_active,
             block_io: self.block_io.iter().copied().collect(),
             block_io_evicted: self.block_io.evicted(),

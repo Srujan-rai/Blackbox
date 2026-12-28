@@ -251,6 +251,12 @@ pub struct Dump {
     /// switch; the other side reads 0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filter_cgroups: Vec<String>,
+    /// True when interrupt time was sampled (`[bpf].irq`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub irq_recorded: bool,
+    /// Interrupt time per CPU, one sample per interval, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub irq: Vec<crate::irq::IrqSample>,
     /// True when block I/O completions were recorded (`[bpf].block_io`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block_io_recorded: bool,
@@ -445,6 +451,12 @@ impl Dump {
         } else if !self.filter_cgroups.is_empty() {
             return Err("cgroup scope requires schema 5".into());
         }
+        if !self.irq_recorded && !self.irq.is_empty() {
+            return Err("irq samples present but irq_recorded is not set".into());
+        }
+        if self.irq.iter().any(|s| s.interval_ns == 0) {
+            return Err("irq sample with a zero interval".into());
+        }
         if !self.block_io_recorded && (!self.block_io.is_empty() || !self.block_devices.is_empty())
         {
             return Err("block I/O present but block_io_recorded is not set".into());
@@ -544,6 +556,8 @@ impl Dump {
             filter_cgroups: Vec::new(),
             stacks_recorded: false,
             stacks: Vec::new(),
+            irq_recorded: false,
+            irq: Vec::new(),
             block_io_recorded: false,
             block_io: Vec::new(),
             block_devices: Vec::new(),

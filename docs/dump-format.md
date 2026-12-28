@@ -44,6 +44,23 @@ existing field, and a reader that ignores them still computes correct
 totals. A dump without `cgroups_recorded` must not carry cgroup IDs or
 names.
 
+## Interrupt time
+
+Dumps recorded with `[bpf].irq` set `irq_recorded: true` and carry `irq`,
+one sample per interval, oldest first:
+
+```json
+{ "ts_ns": 15430787310, "interval_ns": 250000000,
+  "cpus": [ { "cpu": 3, "hardirq_ns": 5100000,
+              "softirq_ns": [0, 210000, 0, 92000000, 0, 0, 0, 1300000, 0, 400000] } ] }
+```
+
+`ts_ns` is the end of the interval. `softirq_ns` follows the kernel's
+vector order: `HI`, `TIMER`, `NET_TX`, `NET_RX`, `BLOCK`, `IRQ_POLL`,
+`TASKLET`, `SCHED`, `HRTIMER`, `RCU`. CPUs with no interrupt time in an
+interval are left out of it. No schema bump: older readers ignore the
+field. A dump without `irq_recorded` must not carry samples.
+
 ## Block I/O
 
 Dumps recorded with `[bpf].block_io` set `block_io_recorded: true` and

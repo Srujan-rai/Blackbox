@@ -42,6 +42,7 @@ timestamped_names = true
 # cmdlines     = false         # keep exec arguments (may contain secrets)
 # stacks       = false         # kernel stack of every task that blocks
 # block_io     = false         # latency of every block I/O request
+# irq          = false         # interrupt time per cpu, sampled every 250 ms
 
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
@@ -247,6 +248,27 @@ Block I/O is device-wide: requests complete in interrupt context, so
 `filter_pids`, `filter_tgids` and `filter_cgroups` do not apply to it. It
 works with all of them. A kernel without readable block tracepoint formats
 logs why and records everything else.
+
+## Interrupt time
+
+Set `[bpf].irq = true` to sample how much of each CPU went to device
+interrupt handlers and to each softirq vector (`NET_RX`, `TIMER`, `BLOCK`,
+`RCU`...). A CPU busy in interrupts looks idle or slow to every task on it,
+so this explains on-CPU time that the scheduler tables cannot. The report
+gains an `interrupt time` table per CPU with the busiest vector and the
+worst 250 ms interval, and Perfetto gets one counter track per CPU:
+
+```text
+    cpu  hardirq  softirq  busiest softirq       peak  peak at
+      3     2.1%    38.4%  NET_RX 36.9%         91.0%  2026-12-28T10:02:30Z (250.0ms interval)
+```
+
+Nothing is emitted per interrupt: the BPF programs add up nanoseconds in
+per-CPU counters, and the daemon reads them every 250 ms. Device handlers
+(`irq_handler_entry`/`_exit`) are counted; the local timer interrupt and
+IPIs do not pass through those tracepoints and are not. A handler that
+interrupts a softirq counts as handler time only. Like `block_io` this is
+CPU-wide and the filters do not apply.
 
 ## PID filter
 

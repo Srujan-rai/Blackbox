@@ -80,6 +80,9 @@ pub struct StatusInfo {
     /// the block tracepoints attached).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block_io: bool,
+    /// Whether interrupt time is being sampled (`[bpf].irq`, attached).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub irq: bool,
     /// `[bpf].filter_cgroups`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_scope: Option<Box<CgroupScope>>,
@@ -158,6 +161,7 @@ mod tests {
                 stacks: false,
                 stacks_dropped: 0,
                 block_io: false,
+                irq: false,
                 cgroup_scope: None,
             }
             .into(),

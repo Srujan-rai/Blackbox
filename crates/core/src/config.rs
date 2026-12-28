@@ -85,6 +85,10 @@ pub struct BpfConfig {
     /// per device. Off by default. Device-wide: the pid and cgroup filters
     /// do not apply, since requests complete in interrupt context.
     pub block_io: bool,
+    /// Sample how much of each CPU went to device interrupt handlers and to
+    /// each softirq vector. Off by default. CPU-wide, like `block_io`: the
+    /// filters do not apply.
+    pub irq: bool,
 }
 
 impl BpfConfig {
@@ -872,6 +876,11 @@ mod tests {
         assert!(!Config::default().bpf.cgroups);
         assert!(!Config::default().bpf.stacks, "stacks are opt-in");
         assert!(!Config::default().bpf.block_io, "block I/O is opt-in");
+        assert!(!Config::default().bpf.irq, "interrupt time is opt-in");
+        assert!(Config::from_toml("[bpf]\nirq = true")
+            .unwrap()
+            .validate()
+            .is_ok());
         let c = Config::from_toml("[bpf]\nblock_io = true\nfilter_pids = [4]").unwrap();
         assert!(c.validate().is_ok() && c.bpf.block_io);
         assert!(Config::from_toml("[bpf]\nstacks = true")
