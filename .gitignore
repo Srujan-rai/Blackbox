@@ -8,3 +8,5 @@
 # Local presentation deck (kept out of the repo on purpose).
 /docs/presentation.html
 __pycache__/
+# Local agent worktrees.
+/.claude/worktrees/
