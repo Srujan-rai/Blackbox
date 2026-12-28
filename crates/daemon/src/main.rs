@@ -17,13 +17,14 @@
 //! PSI — is reported loudly, surfaced as `bpf_attached: false` plus a reason
 //! in `blackbox status`, and the daemon continues in degraded mode.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,13 +75,103 @@ const ACCEPT_POLL_MS: u16 = 250;
 /// How long a client gets to send its whole one-line request, and to take the
 /// response. Real requests arrive in microseconds. This is a total deadline,
 /// not a per-read timeout: a client trickling one byte at a time must not pin
-/// the single IPC thread (and with it `status`, `dump` and `stop` for everyone).
+/// a connection thread, and with it one of the [`MAX_CLIENTS`] slots.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Largest request accepted, newline included. The biggest real request is a
 /// `dump` with an absolute path (PATH_MAX is 4096), so this leaves headroom
 /// while stopping a client that never sends a newline from growing memory.
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
+
+/// Connections served at once. Each has its own thread, so one slow client
+/// no longer holds up `status`, `dump` or `stop` for everyone else.
+const MAX_CLIENTS: usize = 32;
+
+/// Connections one unprivileged user may hold at once. Root and the daemon's
+/// owner are not limited per user, so another user's connection flood can
+/// never lock the operator out; they still count toward [`MAX_CLIENTS`].
+const MAX_CLIENTS_PER_USER: usize = 4;
+
+/// How long shutdown waits for connections still being served, so a dump in
+/// progress finishes writing instead of leaving a temporary file behind.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// Admission control for concurrent connections.
+#[derive(Default)]
+struct Slots {
+    state: Mutex<SlotState>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct SlotState {
+    total: usize,
+    /// Unprivileged connections per uid.
+    per_user: HashMap<u32, usize>,
+}
+
+/// Held by a connection's thread; frees its slot on drop, panics included.
+struct Slot {
+    slots: Arc<Slots>,
+    limited_uid: Option<u32>,
+}
+
+impl Slots {
+    /// A slot for a peer, or `None` when the daemon or this user is at its
+    /// limit. `uid` is `None` for a peer whose credentials could not be read;
+    /// such peers share one per-user budget.
+    fn acquire(self: &Arc<Self>, uid: Option<u32>, privileged: bool) -> Option<Slot> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.total >= MAX_CLIENTS {
+            return None;
+        }
+        let limited_uid = if privileged {
+            None
+        } else {
+            let key = uid.unwrap_or(u32::MAX);
+            let n = st.per_user.entry(key).or_insert(0);
+            if *n >= MAX_CLIENTS_PER_USER {
+                return None;
+            }
+            *n += 1;
+            Some(key)
+        };
+        st.total += 1;
+        Some(Slot {
+            slots: Arc::clone(self),
+            limited_uid,
+        })
+    }
+
+    /// Wait until every connection has finished, or `grace` has passed.
+    /// Returns the number still running.
+    fn wait_idle(&self, grace: Duration) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (st, _) = self
+            .idle
+            .wait_timeout_while(st, grace, |st| st.total > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        st.total
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut st = self.slots.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.total -= 1;
+        if let Some(uid) = self.limited_uid {
+            if let Some(n) = st.per_user.get_mut(&uid) {
+                *n -= 1;
+                if *n == 0 {
+                    st.per_user.remove(&uid);
+                }
+            }
+        }
+        if st.total == 0 {
+            self.slots.idle.notify_all();
+        }
+    }
+}
 
 /// Why a request line could not be read.
 #[derive(Debug, PartialEq, Eq)]
@@ -146,6 +237,41 @@ fn mutations_allowed(peer_uid: Option<u32>) -> bool {
     match peer_uid {
         Some(uid) => uid == 0 || uid == geteuid().as_raw(),
         None => false,
+    }
+}
+
+/// Refusals answered at once; past this a refused connection is just closed.
+const MAX_REFUSALS: usize = 8;
+
+/// Refusals in progress, bounded by [`MAX_REFUSALS`].
+static REFUSALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tell a client over its limit why, without blocking the accept loop.
+///
+/// The request is read first: closing a Unix socket with unread data resets
+/// the connection, and the client would see that instead of the reason.
+fn refuse_busy(stream: UnixStream) {
+    use std::sync::atomic::Ordering;
+    if REFUSALS.fetch_add(1, Ordering::AcqRel) >= MAX_REFUSALS {
+        REFUSALS.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("blackbox-refuse".into())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let _ = read_request(&stream, MAX_REQUEST_BYTES, deadline);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let msg = serde_json::to_string(&Response::Error(format!(
+                "busy: the daemon serves at most {MAX_CLIENTS} connections, \
+                 {MAX_CLIENTS_PER_USER} per user; retry shortly"
+            )))
+            .unwrap_or_default();
+            let _ = (&stream).write_all(format!("{msg}\n").as_bytes());
+            REFUSALS.fetch_sub(1, Ordering::AcqRel);
+        });
+    if spawned.is_err() {
+        REFUSALS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -439,6 +565,23 @@ fn spawn_worker(
 /// flip a flag, and a thread parked in `accept(2)` would never observe it.
 /// The timeout doubles as the IPC thread's shutdown latency bound.
 fn serve(listener: &UnixListener, runtime: &SharedRuntime, socket_path: &str, config_path: &str) {
+    let slots = Arc::new(Slots::default());
+    let socket_path: Arc<str> = socket_path.into();
+    let config_path: Arc<str> = config_path.into();
+    accept_loop(listener, runtime, &slots, &socket_path, &config_path);
+    let left = slots.wait_idle(SHUTDOWN_GRACE);
+    if left > 0 {
+        eprintln!("blackboxd: {left} control connection(s) still busy at shutdown");
+    }
+}
+
+fn accept_loop(
+    listener: &UnixListener,
+    runtime: &SharedRuntime,
+    slots: &Arc<Slots>,
+    socket_path: &Arc<str>,
+    config_path: &Arc<str>,
+) {
     loop {
         if stop_requested() {
             return;
@@ -461,11 +604,32 @@ fn serve(listener: &UnixListener, runtime: &SharedRuntime, socket_path: &str, co
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Err(err) = handle_client(stream, runtime, socket_path, config_path) {
-                    // Dump failures are already reported over the socket;
-                    // what is left here is a client that disconnected
-                    // mid-response, which is their business, not ours.
-                    eprintln!("blackboxd: request failed: {err:#}");
+                let uid = getsockopt::<_, PeerCredentials>(&stream, PeerCredentials)
+                    .map(|c| c.uid())
+                    .ok();
+                let Some(slot) = slots.acquire(uid, mutations_allowed(uid)) else {
+                    refuse_busy(stream);
+                    continue;
+                };
+                let runtime = Arc::clone(runtime);
+                let (socket_path, config_path) = (Arc::clone(socket_path), Arc::clone(config_path));
+                let spawned =
+                    thread::Builder::new()
+                        .name("blackbox-client".into())
+                        .spawn(move || {
+                            let _slot = slot;
+                            if let Err(err) =
+                                handle_client(stream, &runtime, &socket_path, &config_path)
+                            {
+                                // Dump failures are already reported over the
+                                // socket; what is left is a client that
+                                // disconnected mid-response.
+                                eprintln!("blackboxd: request failed: {err:#}");
+                            }
+                        });
+                if let Err(err) = spawned {
+                    // The closure (stream and slot) is dropped with the error.
+                    eprintln!("blackboxd: cannot start a control connection thread: {err}");
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -569,6 +733,55 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_limit_each_user_but_never_the_operator() {
+        let slots = Arc::new(Slots::default());
+        let user: Vec<_> = (0..MAX_CLIENTS_PER_USER)
+            .map(|_| {
+                slots
+                    .acquire(Some(1000), false)
+                    .expect("within the per-user limit")
+            })
+            .collect();
+        assert!(
+            slots.acquire(Some(1000), false).is_none(),
+            "fifth connection of uid 1000"
+        );
+        assert!(
+            slots.acquire(Some(1001), false).is_some(),
+            "another user is unaffected"
+        );
+        // Root and the owner are not limited per user, only by the total.
+        let operator: Vec<_> = (0..MAX_CLIENTS - MAX_CLIENTS_PER_USER)
+            .map(|_| slots.acquire(Some(0), true).expect("operator slot"))
+            .collect();
+        assert!(slots.acquire(Some(0), true).is_none(), "total limit");
+        drop(operator);
+        drop(user);
+        assert!(
+            slots.acquire(Some(1000), false).is_some(),
+            "slots come back on drop"
+        );
+        assert_eq!(slots.wait_idle(Duration::from_millis(10)), 0);
+        let held = slots.acquire(None, false).unwrap();
+        assert_eq!(
+            slots.wait_idle(Duration::from_millis(10)),
+            1,
+            "times out while busy"
+        );
+        let waiter = {
+            let slots = Arc::clone(&slots);
+            thread::spawn(move || slots.wait_idle(Duration::from_secs(5)))
+        };
+        thread::sleep(Duration::from_millis(20));
+        drop(held);
+        assert_eq!(
+            waiter.join().unwrap(),
+            0,
+            "woken when the last connection ends"
+        );
+    }
 
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(5)

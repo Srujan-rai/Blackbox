@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket as socket_mod
 import stat
 import subprocess
 import tempfile
@@ -39,6 +40,29 @@ keep_last = 1
                 time.sleep(0.05)
             else:
                 raise RuntimeError("no control socket after 5 seconds")
+
+            # Silent clients each hold a connection. With every slot taken a
+            # client is told the daemon is busy; with one free, status must
+            # answer at once instead of waiting behind the others. (This runs
+            # as the daemon's owner, which only the total limit applies to.)
+            silent = []
+            for _ in range(32):
+                conn = socket_mod.socket(socket_mod.AF_UNIX)
+                conn.connect(str(socket))
+                silent.append(conn)
+            time.sleep(0.1)
+            started = time.monotonic()
+            busy = subprocess.run([binaries / "blackbox", "--socket", socket, "status"],
+                                  capture_output=True, text=True, timeout=10)
+            assert "busy" in busy.stdout + busy.stderr, busy
+            assert time.monotonic() - started < 1, "a full daemon must refuse quickly"
+            silent.pop().close()
+            time.sleep(0.1)
+            started = time.monotonic()
+            cli("status")
+            assert time.monotonic() - started < 1, "status waited behind a silent client"
+            for conn in silent:
+                conn.close()
 
             status = cli("status")
             assert re.search(rf"^  pid +{daemon.pid}$", status, re.M), status
