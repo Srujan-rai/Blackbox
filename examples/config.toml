@@ -119,3 +119,16 @@ segment_bytes = 16777216
 # How often new records are appended and fdatasynced (100..=60000). A crash
 # loses at most this much of the newest history.
 flush_interval_ms = 1000
+
+[hook]
+# Run a local command after every dump the daemon writes, with the dump's
+# absolute path appended as the last argument. An argv array: no shell is
+# involved, so quotes, $VARS and ; are passed literally. The program must be
+# an absolute, canonical path (no symlink or ..) to a file owned by root or
+# the daemon's user and writable by nobody else. Its environment is only
+# PATH, BLACKBOX_DUMP_PATH, BLACKBOX_TRIGGER and BLACKBOX_TRIGGER_DETAIL. One
+# runs at a time; dumps meanwhile skip it. Users other than root and the
+# daemon's owner see only the program in `blackbox status`. Empty (the default) runs nothing.
+command = []
+# Kill the command and everything it started after this long (100..=600000).
+timeout_ms = 30000

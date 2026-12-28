@@ -4,7 +4,7 @@ use blackbox_core::dump::KernelStack;
 use blackbox_core::dump::{Dump, DumpEvent, HostSnapshot, OverheadInfo, TriggerInfo};
 use blackbox_core::event::SchedSwitch;
 use blackbox_core::history::HistoryRing;
-use blackbox_core::ipc::JournalStatus;
+use blackbox_core::ipc::{HookStatus, JournalStatus};
 use blackbox_core::irq::{IrqRing, IrqSample};
 use blackbox_core::journal::{Counters, SegmentHeader};
 use blackbox_core::latency::{LatencyFired, LatencyMonitor};
@@ -69,6 +69,8 @@ pub struct Runtime {
     stacks_compacted_ns: Option<u64>,
     /// Last report from the journal thread, when `[journal]` is enabled.
     journal: Option<JournalStatus>,
+    /// The post-dump hook's counters, when `[hook]` is configured.
+    hook: Option<HookStatus>,
 }
 
 /// How far the journal thread has read each stream, as ring push counts.
@@ -276,7 +278,7 @@ fn monotonic_ns() -> Option<u64> {
     Some(secs.saturating_mul(1_000_000_000).saturating_add(nanos))
 }
 
-fn unix_now_ns() -> u64 {
+pub(crate) fn unix_now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -294,6 +296,7 @@ impl Runtime {
         let lifecycle = LifecycleRing::new(config.history.max_events, config.history.max_seconds);
         let block_io = BlockIoRing::new(config.history.max_events, config.history.max_seconds);
         let max_seconds = config.history.max_seconds;
+        let hook = config.hook.enabled().then(|| HookStatus::new(&config.hook));
         Self {
             history,
             lifecycle,
@@ -320,6 +323,7 @@ impl Runtime {
             stacks: StackTable::default(),
             stacks_compacted_ns: None,
             journal: None,
+            hook,
         }
     }
 
@@ -398,6 +402,14 @@ impl Runtime {
 
     pub fn journal_status(&self) -> Option<&JournalStatus> {
         self.journal.as_ref()
+    }
+
+    pub fn hook_status(&self) -> Option<&HookStatus> {
+        self.hook.as_ref()
+    }
+
+    pub fn hook_status_mut(&mut self) -> Option<&mut HookStatus> {
+        self.hook.as_mut()
     }
 
     pub fn observe_psi(&mut self, snapshot: &PsiSnapshot) -> Vec<TriggerFired> {

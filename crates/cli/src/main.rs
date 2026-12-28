@@ -1,6 +1,7 @@
 use anyhow::Result;
 use blackbox_core::diff::{render_diff, DiffOptions};
 use blackbox_core::dump::Dump;
+use blackbox_core::event::printable;
 use blackbox_core::ipc::{Request, Response, StatusInfo, DEFAULT_SOCKET_PATHS};
 use blackbox_core::perfetto::{write_chrome_json, ExportOptions};
 use blackbox_core::report::{render_report_with, ReportOptions};
@@ -375,6 +376,41 @@ fn print_status(info: StatusInfo) {
         _ => println!("last trigger      none yet"),
     }
     print_journal(&info);
+    print_hook(&info);
+}
+
+fn print_hook(info: &StatusInfo) {
+    let Some(h) = &info.hook else { return };
+    // The command comes from root's config, the outcome from the daemon;
+    // escaped all the same, like everything printed to a terminal here.
+    let command: Vec<_> = h.command.iter().map(|a| printable(a)).collect();
+    println!();
+    if h.hidden_args > 0 {
+        println!(
+            "post-dump hook    {} ({} argument(s) shown only to the daemon owner and root)",
+            command.join(" "),
+            h.hidden_args
+        );
+    } else {
+        println!("post-dump hook    {}", command.join(" "));
+    }
+    println!("  timeout         {} ms", h.timeout_ms);
+    println!(
+        "  runs            {} ({} failed, {} skipped while busy){}",
+        h.runs,
+        h.failures,
+        h.skipped,
+        if h.running { ", one running now" } else { "" }
+    );
+    match (&h.last_outcome, &h.last_dump) {
+        (Some(outcome), Some(dump)) => println!(
+            "  last run        {} for {}",
+            printable(outcome),
+            printable(dump)
+        ),
+        (Some(outcome), None) => println!("  last run        {}", printable(outcome)),
+        _ => println!("  last run        none yet"),
+    }
 }
 
 fn print_journal(info: &StatusInfo) {

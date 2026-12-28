@@ -93,6 +93,41 @@ pub struct StatusInfo {
     /// The on-disk journal (`[journal]`), when enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<Box<JournalStatus>>,
+    /// The post-dump hook (`[hook]`), when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<Box<HookStatus>>,
+}
+
+/// The post-dump hook's configuration and what its runs did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HookStatus {
+    /// The full argv for the daemon's owner and root; only the program for
+    /// anyone else (see `hidden_args`).
+    pub command: Vec<String>,
+    /// Arguments left out of `command` for a caller who may not dump.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub hidden_args: u64,
+    pub timeout_ms: u64,
+    /// Runs finished, successful or not (refusals and spawn errors too).
+    #[serde(default)]
+    pub runs: u64,
+    /// Runs that did not exit with status 0.
+    #[serde(default)]
+    pub failures: u64,
+    /// Dumps whose hook was not run because the previous one still ran.
+    #[serde(default)]
+    pub skipped: u64,
+    #[serde(default)]
+    pub running: bool,
+    /// How the last run ended, e.g. "exited with status 0".
+    #[serde(default)]
+    pub last_outcome: Option<String>,
+    /// The dump the last run was given.
+    #[serde(default)]
+    pub last_dump: Option<String>,
+    /// When the last run ended (unix ns).
+    #[serde(default)]
+    pub last_unix_ns: Option<u64>,
 }
 
 /// What the journal thread last reported.
@@ -208,6 +243,13 @@ mod tests {
                     error: Some("disk full".into()),
                     ..Default::default()
                 })),
+                hook: Some(Box::new(HookStatus {
+                    command: vec!["/usr/local/bin/ship".into()],
+                    runs: 2,
+                    failures: 1,
+                    last_outcome: Some("exited with status 3".into()),
+                    ..Default::default()
+                })),
             }
             .into(),
         );
@@ -217,6 +259,9 @@ mod tests {
                 let journal = s.journal.as_deref().unwrap();
                 assert_eq!(journal.bytes, 4096);
                 assert_eq!(journal.error.as_deref(), Some("disk full"));
+                let hook = s.hook.as_deref().unwrap();
+                assert_eq!((hook.runs, hook.failures), (2, 1));
+                assert_eq!(hook.command, ["/usr/local/bin/ship"]);
                 assert_eq!(s.pid, Some(42));
                 assert_eq!(s.switch_span_ns, Some(250_000_000));
                 assert_eq!(s.events_dropped_kernel, 1);

@@ -68,8 +68,22 @@ impl CapSet {
 
 /// The effective set from `/proc/self/status` text (`CapEff:\t...`, hex).
 pub fn effective(status: &str) -> Option<CapSet> {
+    field(status, "CapEff:")
+}
+
+/// The ambient set (`CapAmb:`): what an unprivileged `execve` keeps.
+pub fn ambient(status: &str) -> Option<CapSet> {
+    field(status, "CapAmb:")
+}
+
+/// The inheritable set (`CapInh:`).
+pub fn inheritable(status: &str) -> Option<CapSet> {
+    field(status, "CapInh:")
+}
+
+fn field(status: &str, name: &str) -> Option<CapSet> {
     status.lines().find_map(|line| {
-        let hex = line.strip_prefix("CapEff:")?.trim();
+        let hex = line.strip_prefix(name)?.trim();
         u64::from_str_radix(hex, 16).ok().map(CapSet)
     })
 }
@@ -252,6 +266,19 @@ CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\n";
         assert_eq!(effective("CapEff:\t0000000000000000\n"), Some(CapSet(0)));
         assert_eq!(effective("Name:\tx\n"), None);
         assert_eq!(effective("CapEff:\tzz\n"), None);
+    }
+
+    #[test]
+    fn parses_ambient_and_inheritable_sets() {
+        assert_eq!(ambient(ROOT), Some(CapSet(0)));
+        assert_eq!(inheritable(ROOT), Some(CapSet(0)));
+        let service = "CapInh:\t000000c000000004\nCapAmb:\t0000008000000000\n";
+        assert_eq!(
+            inheritable(service),
+            Some(set(&[CAP_BPF, CAP_PERFMON, CAP_DAC_READ_SEARCH]))
+        );
+        assert_eq!(ambient(service), Some(set(&[CAP_BPF])));
+        assert_eq!(ambient("CapEff:\t0\n"), None);
     }
 
     #[test]

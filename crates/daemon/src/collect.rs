@@ -67,7 +67,21 @@ static DUMP_GATE: Mutex<()> = Mutex::new(());
 /// to record the trigger for `status`. The collector keeps draining the
 /// kernel ring buffer throughout, which matters because dumps happen exactly
 /// when the machine is busiest.
+///
+/// The post-dump hook (`[hook]`) is started last, with neither the dump
+/// gate nor the runtime lock held; starting it only spawns a thread.
 pub fn dump_now(
+    runtime: &SharedRuntime,
+    reason: &str,
+    detail: Option<&str>,
+    requested: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    let path = write_dump(runtime, reason, detail, requested)?;
+    crate::hook::after_dump(runtime, &path, reason, detail);
+    Ok(path)
+}
+
+fn write_dump(
     runtime: &SharedRuntime,
     reason: &str,
     detail: Option<&str>,
