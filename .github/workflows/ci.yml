@@ -46,6 +46,11 @@ jobs:
           for script in scripts/*.sh scripts/ci/*.sh; do bash -n "$script"; done
           python3 -m py_compile scripts/ci/*.py
 
+      # The release pipeline builds its tables with this script; check it
+      # against recorded VM results so it cannot rot between releases.
+      - name: Measurement tables from recorded results
+        run: python3 scripts/ci/test_measurements.py
+
       - name: Test
         run: cargo test --workspace --locked
 
@@ -235,4 +240,16 @@ jobs:
       - name: Verify live BPF collection and both report formats
         env:
           BLACKBOX_BPF_OBJECT: target/vm/blackbox-bpf
-        run: scripts/ci/kernel-vm.sh "${{ matrix.kernel }}"
+          RESULTS: results/smoke-${{ matrix.kernel }}.jsonl
+        run: |
+          mkdir -p results
+          scripts/ci/kernel-vm.sh "${{ matrix.kernel }}"
+      # The same machine-readable lines the release turns into its
+      # supported-kernel table (scripts/ci/measurements.py).
+      - name: Upload smoke result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-smoke-${{ matrix.kernel }}
+          path: results/
+          if-no-files-found: warn

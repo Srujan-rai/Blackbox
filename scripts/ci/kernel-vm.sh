@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Boot a disposable, diskless x86_64 VM. No host BPF privileges or network
 # access inside the guest. Run from the repository root after building.
+#
+# RESULTS=path appends the guest's machine-readable result lines (JSON, one
+# per line) and a final host line with the verdict, also on failure.
+# Bench mode: BENCH_REPS, BENCH_SWITCH_ROUNDS, BENCH_CPU_ROUNDS and
+# BENCH_CONFIGS (space-separated) override the guest defaults; without KVM
+# it falls back to TCG and labels its results so.
 set -euo pipefail
 version=${1:?usage: kernel-vm.sh 5.15|6.1|6.8|7.0 [smoke|compare|bench]}
 mode=${2:-smoke}
@@ -11,15 +17,19 @@ mkdir -p "$root"/{bin,dev,proc,sys,run,tmp,usr/bin}
 ubuntu=https://mirrors.edge.kernel.org/ubuntu/pool/main/l/linux-signed
 case "$version" in
     5.15)
+        distro=Ubuntu
         url=$ubuntu/linux-image-5.15.0-25-generic_5.15.0-25.25_amd64.deb
         hash=ad56f8c442a54d4f5ff2dff010d00321d53e32b543f3a92f3ba4e042d20a71da ;;
     6.1)
+        distro=Debian
         url=https://deb.debian.org/debian/pool/main/l/linux-signed-amd64/linux-image-6.1.0-47-cloud-amd64_6.1.170-3_amd64.deb
         hash=139e51253b0d93db1ba3eb87707f76f3c5a7d83a50a5e5aacbda010ad21bd73a ;;
     6.8)
+        distro=Ubuntu
         url=$ubuntu/linux-image-6.8.0-31-generic_6.8.0-31.31_amd64.deb
         hash=fd2ed023c84163e62c73d3b7b613a9b004bd31e335641c23d42bd249e489fbe6 ;;
     7.0)
+        distro=Ubuntu
         url=$ubuntu/linux-image-7.0.0-14-generic_7.0.0-14.14_amd64.deb
         hash=e08c352cfca2fdef34f216cb67dae41712abfc8d76e983d8608f95486aa2ee6b ;;
     *) echo "Unsupported kernel $version" >&2; exit 2 ;;
@@ -66,7 +76,13 @@ cp scripts/ci/kernel-test.py "$root/"
 case "$mode" in
     smoke) ;;
     compare|bench)
-        install_program "${PERF:-$(command -v perf)}" usr/bin/perf
+        perf=${PERF:-$(command -v perf || true)}
+        if [[ $mode == compare || $(head -c4 "$perf" 2>/dev/null) == $'\x7fELF' ]]; then
+            install_program "$perf" usr/bin/perf
+        else
+            # bench.sh only adds a context-switch count when perf exists.
+            echo "No native perf binary: bench runs without its switch count" >&2
+        fi
         if [[ $mode == compare ]]; then
             install_program "${RUNQLAT:-/usr/sbin/runqlat-libbpf}" usr/bin/runqlat
             cp scripts/ci/compare.py "$root/"
@@ -78,7 +94,32 @@ case "$mode" in
         fi ;;
     *) echo "Unknown test $mode" >&2; exit 2 ;;
 esac
-printf '%s\n' "$version" "$mode" > "$root/test-args"
+accel=(-accel tcg -cpu max)
+accel_name=tcg
+if [[ -w /dev/kvm && ${TCG:-0} != 1 ]]; then
+    accel=(-accel kvm -cpu host)
+    accel_name=kvm
+elif [[ $mode == compare ]]; then
+    echo "Timing comparisons require KVM" >&2
+    exit 1
+elif [[ $mode == bench ]]; then
+    echo "No usable /dev/kvm: benchmarking under TCG, results are labelled tcg" >&2
+fi
+printf '%s\n' "$version" "$mode" "$accel_name" > "$root/test-args"
+if [[ $mode == bench ]]; then
+    # Defaults sized for KVM; software emulation runs each round far slower.
+    if [[ $accel_name == kvm ]]; then
+        reps=7 switch_rounds=100000 cpu_rounds=200000
+    else
+        reps=5 switch_rounds=10000 cpu_rounds=20000
+    fi
+    {
+        echo "reps=${BENCH_REPS:-$reps}"
+        echo "switch_rounds=${BENCH_SWITCH_ROUNDS:-$switch_rounds}"
+        echo "cpu_rounds=${BENCH_CPU_ROUNDS:-$cpu_rounds}"
+        echo "configs=${BENCH_CONFIGS:-}"
+    } > "$root/bench-args"
+fi
 cat > "$root/init" <<'INIT'
 #!/bin/sh
 export PATH=/usr/bin:/bin
@@ -104,16 +145,22 @@ poweroff -f
 INIT
 chmod +x "$root/init"
 (cd "$root" && find . -print0 | cpio --quiet --null -o -H newc | gzip -1 > "$work/initrd.gz")
-accel=(-accel tcg -cpu max)
-if [[ -w /dev/kvm && ${TCG:-0} != 1 ]]; then
-    accel=(-accel kvm -cpu host)
-elif [[ $mode != smoke ]]; then
-    echo "Timing tests require KVM" >&2
-    exit 1
-fi
 echo "Booting $version ($mode, ${accel[*]})"
-timeout 240 qemu-system-x86_64 "${accel[@]}" -smp 4 -m 1024 -nodefaults \
+if [[ $mode == bench ]]; then default_timeout=2400; else default_timeout=240; fi
+vm_status=0
+timeout "${VM_TIMEOUT:-$default_timeout}" qemu-system-x86_64 "${accel[@]}" -smp 4 -m 1024 -nodefaults \
     -no-reboot -display none -serial stdio -monitor none -nic none \
     -kernel "$work/kernel"/boot/vmlinuz-* -initrd "$work/initrd.gz" \
-    -append 'console=ttyS0 quiet panic=-1 rdinit=/init' | tr -d '\r' | tee "$work/log"
-grep -qx BLACKBOX_VM_PASS "$work/log"
+    -append 'console=ttyS0 quiet panic=-1 rdinit=/init' | tr -d '\r' | tee "$work/log" || vm_status=$?
+pass=false
+if [[ $vm_status == 0 ]] && grep -qx BLACKBOX_VM_PASS "$work/log"; then
+    pass=true
+fi
+if [[ -n ${RESULTS:-} ]]; then
+    {
+        sed -n 's/^BLACKBOX_RESULT //p' "$work/log"
+        printf '{"kind": "vm", "kernel": "%s", "mode": "%s", "accel": "%s", "distro": "%s", "package": "%s", "pass": %s}\n' \
+            "$version" "$mode" "$accel_name" "$distro" "$(basename "$url" .deb)" "$pass"
+    } >> "$RESULTS"
+fi
+[[ $pass == true ]]

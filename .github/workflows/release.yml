@@ -12,7 +12,9 @@ on:
         type: string
 
 # Read-only by default. Only the publish job, which runs no build tools,
-# gets contents: write to create the GitHub Release.
+# gets contents: write to create the GitHub Release. The build is booted on
+# every supported kernel (measure jobs), the results become
+# measurements.md (report job), and a failed smoke boot stops the release.
 permissions:
   contents: read
 
@@ -159,11 +161,132 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  measure:
+    # Smoke boots feed the supported-kernel table and gate the release; bench
+    # boots feed the overhead table. Both measure the packaged build.
+    name: ${{ matrix.mode == 'smoke' && 'Smoke test' || 'Overhead' }} on Linux ${{ matrix.kernel }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.mode == 'bench' && 60 || 20 }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ['5.15', '6.1', '6.8', '7.0']
+        mode: [smoke, bench]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download build
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.root }}
+          path: dist
+
+      - name: Unpack the release tarball
+        env:
+          ROOT: ${{ needs.build.outputs.root }}
+        run: |
+          set -euo pipefail
+          tar -xzf "dist/${ROOT}.tar.gz" -C dist
+          mkdir -p target/release
+          cp "dist/${ROOT}/blackbox" "dist/${ROOT}/blackboxd" "dist/${ROOT}/blackbox-bench" target/release/
+          cp "dist/${ROOT}/blackbox-bpf.o" blackbox-bpf.o
+
+      - name: Prepare QEMU and KVM
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static cpio qemu-system-x86
+          # GitHub's documented way to let the runner user open /dev/kvm.
+          if [[ -e /dev/kvm ]]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+          # kernel-vm.sh falls back to TCG and labels its results.
+          if [[ -w /dev/kvm ]]; then echo "KVM available"; else echo "::warning::no usable /dev/kvm, results come from TCG"; fi
+
+      - name: Boot Linux ${{ matrix.kernel }} (${{ matrix.mode }})
+        env:
+          RESULTS: results/${{ matrix.mode }}-${{ matrix.kernel }}.jsonl
+          KERNEL: ${{ matrix.kernel }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          mkdir -p results
+          scripts/ci/kernel-vm.sh "$KERNEL" "$MODE"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: measure-${{ matrix.mode }}-${{ matrix.kernel }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  report:
+    name: Measurement tables
+    needs: [build, measure]
+    # Runs after failed boots too: the tables show them, then this job fails
+    # when any supported kernel did not pass its smoke test.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download results
+        uses: actions/download-artifact@v7
+        # Nothing to download is a result too: the tables say "not run" and
+        # the smoke requirement below fails the job.
+        continue-on-error: true
+        with:
+          pattern: measure-*
+          path: results
+          merge-multiple: true
+      - name: Build tables
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          # An empty input still produces tables (every kernel "not run").
+          mkdir -p measurements results
+          touch results/none.jsonl
+          status=0
+          python3 scripts/ci/measurements.py results/*.jsonl \
+            --title "Blackbox ${VERSION} measurements" \
+            --markdown measurements/measurements.md \
+            --summary measurements/summary.md \
+            --json measurements/measurements.json \
+            --require 5.15,6.1,6.8,7.0 || status=$?
+          cat measurements/measurements.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload tables
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: measurements
+          path: measurements/
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     name: Publish release
-    needs: build
-    # Only create a release for a real tag, or when a tag was supplied.
-    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+    needs: [build, report]
+    # Only create a release for a real tag, or when a tag was supplied, and
+    # only when every supported kernel passed (report succeeded). A failed
+    # bench job shows in the tables without blocking the release.
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && needs.report.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/') || inputs.tag != '') }}
     runs-on: ubuntu-latest
     # The only job that can write: it downloads the build job's artifact and
     # creates the release, and checks out or builds nothing.
@@ -176,12 +299,54 @@ jobs:
           name: ${{ needs.build.outputs.root }}
           path: dist
 
+      - name: Download measurements
+        uses: actions/download-artifact@v7
+        with:
+          name: measurements
+          path: measurements
+
       - name: Verify checksums
         run: |
           set -euo pipefail
           cd dist
           ls -l
           sha256sum -c ./*.sha256
+
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          cat > release-body.md <<'EOF'
+          Prebuilt binaries for Linux x86_64 (`x86_64-unknown-linux-gnu`).
+
+          ### Requirements
+          - **Kernel:** Linux 5.15 or newer (BPF ring buffer + BTF + PSI).
+          - **Privileges:** loading the BPF program needs `CAP_BPF` and
+            `CAP_PERFMON`, or root. `blackbox report` needs no privileges.
+          - **glibc:** 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40,
+            RHEL 10). Older distributions need a source build.
+
+          ### Contents
+          - `blackbox` (CLI) and `blackboxd` (daemon)
+          - `blackbox-bpf.o` (BPF object, carries `.BTF`)
+          - `blackbox-bench` (workload for the overhead benchmark)
+          - `scripts/demo.sh`, `scripts/bench.sh`
+          - `examples/config.toml`
+          - `contrib/blackboxd.service`
+          - `README.md`, `LICENSE`
+
+          `.deb` and `.rpm` packages install the same binaries to
+          `/usr/bin`, the object to `/usr/lib/blackbox/`, the systemd unit,
+          the `blackbox` system user and `/etc/blackbox/config.toml`. The
+          service is not enabled on install: `sudo systemctl enable --now
+          blackboxd`.
+
+          Verify the download against the attached `.sha256` file.
+          EOF
+          {
+            echo
+            cat measurements/summary.md
+          } >> release-body.md
+          cat release-body.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
@@ -190,35 +355,12 @@ jobs:
           name: ${{ needs.build.outputs.version }}
           generate_release_notes: true
           fail_on_unmatched_files: true
-          body: |
-            Prebuilt binaries for Linux x86_64 (`x86_64-unknown-linux-gnu`).
-
-            ### Requirements
-            - **Kernel:** Linux 5.15 or newer (BPF ring buffer + BTF + PSI).
-            - **Privileges:** loading the BPF program needs `CAP_BPF` and
-              `CAP_PERFMON`, or root. `blackbox report` needs no privileges.
-            - **glibc:** 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40,
-              RHEL 10). Older distributions need a source build.
-
-            ### Contents
-            - `blackbox` (CLI) and `blackboxd` (daemon)
-            - `blackbox-bpf.o` (BPF object, carries `.BTF`)
-            - `blackbox-bench` (workload for the overhead benchmark)
-            - `scripts/demo.sh`, `scripts/bench.sh`
-            - `examples/config.toml`
-            - `contrib/blackboxd.service`
-            - `README.md`, `LICENSE`
-
-            `.deb` and `.rpm` packages install the same binaries to
-            `/usr/bin`, the object to `/usr/lib/blackbox/`, the systemd unit,
-            the `blackbox` system user and `/etc/blackbox/config.toml`. The
-            service is not enabled on install: `sudo systemctl enable --now
-            blackboxd`.
-
-            Verify the download against the attached `.sha256` file.
+          body_path: release-body.md
           files: |
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
             dist/*.sha256
             dist/blackbox-bpf.o
+            measurements/measurements.md
+            measurements/measurements.json

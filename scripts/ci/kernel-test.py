@@ -11,7 +11,8 @@ import subprocess
 import time
 import threading
 
-version, mode = Path("/test-args").read_text().splitlines()
+version, mode, *rest = Path("/test-args").read_text().splitlines()
+accel = rest[0] if rest else "kvm"
 kernel = os.uname().release
 print("Running on", kernel)
 assert kernel.startswith(version + ".")
@@ -41,6 +42,53 @@ def perf_counters(stack):
     return counters
 
 
+# What the smoke test saw attach, for the supported-kernel table
+# (scripts/ci/measurements.py). Printed as one JSON line at the end.
+RESULT = {"kind": "smoke", "kernel": version, "release": kernel, "accel": accel,
+          "programs": None, "hooks": [], "sources": {}}  # source -> programs
+# `status` lines that show an opt-in source attached and recording.
+SOURCE_LINES = {
+    "cgroups": "  cgroups         recorded",
+    "stacks": "  kernel stacks   recorded",
+    "block_io": "  block i/o       latency recorded",
+    "irq": "  interrupts      time per cpu",
+    "cmdlines": "  exec arguments  recorded",
+    "filter_tgids": "  scope           all threads of process",
+    "filter_cgroups": "  scope           cgroups ",
+}
+
+
+def attached_programs(pid):
+    """Count the daemon's attached BPF programs from its descriptors: one
+    bpf link per attachment, or a perf event where the kernel or loader
+    attaches a tracepoint without a link."""
+    links, perf = [], 0
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue
+        if target == "anon_inode:[perf_event]":
+            perf += 1
+        elif target in ("anon_inode:bpf_link", "anon_inode:bpf-link",
+                        "anon_inode:bpf-raw-tracepoint"):
+            info = (Path(f"/proc/{pid}/fdinfo") / fd.name).read_text()
+            kind = re.search(r"^link_type:\s*(\S+)", info, re.M)
+            links.append(kind.group(1) if kind else "raw_tracepoint")
+    # A perf link keeps its perf event alive without the daemon holding it.
+    return len(links) + perf
+
+
+def note_attached(pid, status):
+    programs = attached_programs(pid)
+    if RESULT["programs"] is None:
+        RESULT["programs"] = programs
+    for name, line in SOURCE_LINES.items():
+        if line in status:
+            # Programs attached with this source on, where it was tested.
+            RESULT["sources"][name] = max(programs, RESULT["sources"].get(name, 0))
+
+
 def wait_ready(daemon):
     for _ in range(300):
         assert daemon.poll() is None, "daemon exited"
@@ -54,6 +102,7 @@ def wait_ready(daemon):
     print(status)
     assert "bpf collection    attached" in status
     assert "runq latency    measured" in status
+    note_attached(daemon.pid, status)
     return status
 
 
@@ -80,6 +129,7 @@ def smoke():
             for name, fds in counters.items():
                 count = sum(int.from_bytes(os.read(fd, 8), "little") for fd in fds)
                 assert count > 0, f"perf could not observe sched_{name}"
+                RESULT["hooks"].append(f"sched_{name}")
         time.sleep(0.3)
         cli("dump", "-o", "/tmp/trace.json")
         trace = json.loads(Path("/tmp/trace.json").read_bytes())
@@ -819,6 +869,51 @@ def diff_check():
     print("Diff passed:", rows[0].strip())
 
 
+def bench_args():
+    args = dict(line.split("=", 1) for line in Path("/bench-args").read_text().splitlines())
+    return (int(args["reps"]), {"switch": int(args["switch_rounds"]), "cpu": int(args["cpu_rounds"])},
+            args["configs"].split() or list(BENCH_CONFIGS))
+
+
+# Each configuration gets its own untraced baseline, alternating with its
+# traced runs, so drift on the host shows up in both halves of a comparison.
+BENCH_CONFIGS = {
+    "default": {},
+    "filter_pids": {"FILTER_PIDS": "999999"},
+    "cgroups": {"CGROUPS": "1"},
+    "stacks": {"STACKS": "1"},
+    "block_io": {"BLOCK_IO": "1"},
+    "irq": {"IRQ": "1"},
+    "cmdlines": {"CMDLINES": "1"},
+}
+
+
+def bench():
+    reps, rounds, configs = bench_args()
+    failed = []
+    for scenario in ("switch", "cpu"):
+        for config in configs:
+            result = Path("/tmp/bench-result.json")
+            result.unlink(missing_ok=True)
+            env = dict(os.environ, **BENCH_CONFIGS[config], SCENARIO=scenario,
+                       ROUNDS=str(rounds[scenario]), REPS=str(reps), PIN_BENCH="0", ALTERNATE="1",
+                       KEEP="/tmp/bench.json", RESULT_JSON=str(result))
+            line = {"kind": "bench", "kernel": version, "release": kernel, "accel": accel,
+                    "scenario": scenario, "config": config}
+            try:
+                subprocess.run(["bash", "/bench.sh"], check=True, env=env, timeout=900)
+                line.update(json.loads(result.read_text()))
+                if config == "filter_pids":
+                    dump = json.loads(Path("/tmp/bench.json").read_text())
+                    assert dump["filter_pids"] == [999999] and not dump["events"]
+            except (subprocess.SubprocessError, OSError, AssertionError, ValueError) as err:
+                print(f"bench {scenario}/{config} failed: {err!r}")
+                line["error"] = repr(err)
+                failed.append(f"{scenario}/{config}")
+            print("BLACKBOX_RESULT", json.dumps(line, sort_keys=True))
+    assert not failed, failed
+
+
 smoke()
 if mode == "smoke":
     # The guest's root comes from an initramfs built without root: owned by
@@ -838,11 +933,6 @@ if mode == "smoke":
     cgroup_attribution()
     cgroup_scope()
     diff_check()
+    print("BLACKBOX_RESULT", json.dumps(RESULT, sort_keys=True))
 elif mode == "bench":
-    for pid in ("", "999999"):
-        subprocess.run(["bash", "/bench.sh"], check=True,
-                       env=dict(os.environ, FILTER_PIDS=pid, KEEP="/tmp/bench.json",
-                                PIN_BENCH="0", REPS="7"))
-        if pid:
-            dump = json.loads(Path("/tmp/bench.json").read_text())
-            assert dump["filter_pids"] == [int(pid)] and not dump["events"]
+    bench()

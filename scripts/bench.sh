@@ -28,7 +28,15 @@
 #   CGROUPS=1    record cgroups ([bpf] cgroups = true); not with FILTER_PIDS
 #   STACKS=1     record kernel stacks of blocking tasks ([bpf] stacks = true);
 #                not with FILTER_PIDS; combines with CGROUPS=1
+#   BLOCK_IO=1   record block I/O latency ([bpf] block_io = true)
+#   IRQ=1        sample interrupt time ([bpf] irq = true)
+#   CMDLINES=1   record exec arguments ([bpf] cmdlines = true)
+#                The opt-in sources combine; each is checked in `status`.
 #   KEEP      where to copy the traced dump (default: ./blackbox-bench-traced.json)
+#   ALTERNATE=1  alternate baseline and traced reps, starting a fresh daemon
+#                for each traced rep; steadier on a shared or virtual host
+#   RESULT_JSON  also write every rep's time, daemon CPU and kernel drops
+#                there as JSON (scripts/ci/measurements.py reads it)
 set -euo pipefail
 
 BIN_DIR=${BIN_DIR:-target/release}
@@ -100,21 +108,7 @@ echo "  filter_pids   ${FILTER_PIDS:-all}"
 echo
 
 # ---------------------------------------------------------------------------
-# Baseline: no daemon.
-# ---------------------------------------------------------------------------
-BASE_FILE=$WORK/baseline
-echo "baseline (no daemon)…"
-"${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 4))" >/dev/null   # same warmup as traced
-for i in $(seq 1 "$REPS"); do
-  ns=$("${BENCH_CMD[@]}" "$SCENARIO" "$ROUNDS" | elapsed_ns)
-  echo "  rep $i: $ns ns"
-  echo "$ns" >> "$BASE_FILE"
-done
-BASE_MED=$(median < "$BASE_FILE")
-BASE_MIN=$(sort -n "$BASE_FILE" | head -1)
-
-# ---------------------------------------------------------------------------
-# Traced: start the daemon, wait until the BPF program is attached.
+# Daemon configuration.
 # ---------------------------------------------------------------------------
 mkdir -p "$WORK/dumps"
 cat > "$WORK/config.toml" <<EOF
@@ -132,56 +126,148 @@ EOF
 
 # Optional pid filter, appended when FILTER_PIDS is set — turns the traced
 # phase into a measurement of the filter's mitigation (see docs/overhead.md).
+# The opt-in sources each add one key.
+BPF_KEYS=()
 if [ -n "${FILTER_PIDS:-}" ]; then
   filter_array=$(echo "$FILTER_PIDS" | tr -d '[:space:]' | sed 's/,/, /g')
-  printf '[bpf]\nfilter_pids = [%s]\n' "$filter_array" >> "$WORK/config.toml"
-elif [ "${CGROUPS:-0}" = 1 ] || [ "${STACKS:-0}" = 1 ]; then
-  printf '[bpf]\n' >> "$WORK/config.toml"
-  if [ "${CGROUPS:-0}" = 1 ]; then printf 'cgroups = true\n' >> "$WORK/config.toml"; fi
-  if [ "${STACKS:-0}" = 1 ]; then printf 'stacks = true\n' >> "$WORK/config.toml"; fi
+  BPF_KEYS+=("filter_pids = [$filter_array]")
 fi
-
-"${DAEMON_CMD[@]}" --config "$WORK/config.toml" >"$WORK/daemon.log" 2>&1 &
-DAEMON_PID=$!
-
-attached=0
-for _ in $(seq 1 50); do
-  if status=$("$BLACKBOX" status 2>/dev/null) && grep -qE '^bpf collection +attached$' <<<"$status"; then
-    attached=1
-    break
+SOURCES=()
+for source in CGROUPS STACKS BLOCK_IO IRQ CMDLINES; do
+  if [ "${!source:-0}" = 1 ]; then
+    key=$(tr '[:upper:]' '[:lower:]' <<<"$source")
+    SOURCES+=("$key")
+    BPF_KEYS+=("$key = true")
   fi
-  sleep 0.2
 done
-[ "$attached" -eq 1 ] || {
-  echo "--- daemon log ---" >&2
-  cat "$WORK/daemon.log" >&2
-  die "daemon did not attach its BPF program"
+if [ "${#BPF_KEYS[@]}" -gt 0 ]; then
+  printf '[bpf]\n' >> "$WORK/config.toml"
+  printf '%s\n' "${BPF_KEYS[@]}" >> "$WORK/config.toml"
+fi
+echo "  sources       ${SOURCES[*]:-none}"
+if [ "${ALTERNATE:-0}" = 1 ]; then
+  echo "  order         alternating, a fresh daemon per traced rep"
+else
+  echo "  order         every baseline rep, then every traced rep"
+fi
+echo
+
+# Start the daemon and wait until the BPF program is attached with every
+# requested source.
+start_daemon() {
+  "${DAEMON_CMD[@]}" --config "$WORK/config.toml" >"$WORK/daemon.log" 2>&1 &
+  DAEMON_PID=$!
+  local attached=0
+  for _ in $(seq 1 50); do
+    if status=$("$BLACKBOX" status 2>/dev/null) && grep -qE '^bpf collection +attached$' <<<"$status"; then
+      attached=1
+      break
+    fi
+    sleep 0.2
+  done
+  [ "$attached" -eq 1 ] || {
+    echo "--- daemon log ---" >&2
+    cat "$WORK/daemon.log" >&2
+    die "daemon did not attach its BPF program"
+  }
+  grep -qE "^  pid +$DAEMON_PID$" <<<"$status" || die "connected to a different daemon"
+  if [ -n "${FILTER_PIDS:-}" ]; then
+    grep -Fq "pid(s): [$filter_array]" <<<"$status" || die "PID filter was not applied"
+  fi
+  if [ "${CGROUPS:-0}" = 1 ]; then
+    grep -q "cgroups         recorded" <<<"$status" || die "cgroup recording was not applied"
+  fi
+  if [ "${STACKS:-0}" = 1 ]; then
+    grep -q "kernel stacks   recorded" <<<"$status" || die "stack recording was not applied"
+  fi
+  if [ "${BLOCK_IO:-0}" = 1 ]; then
+    grep -q "block i/o       latency recorded" <<<"$status" || die "block I/O recording was not applied"
+  fi
+  if [ "${IRQ:-0}" = 1 ]; then
+    grep -q "interrupts      time per cpu" <<<"$status" || die "interrupt time was not applied"
+  fi
+  if [ "${CMDLINES:-0}" = 1 ]; then
+    grep -q "exec arguments  recorded" <<<"$status" || die "exec arguments were not applied"
+  fi
 }
-grep -qE "^  pid +$DAEMON_PID$" <<<"$status" || die "connected to a different daemon"
-if [ -n "${FILTER_PIDS:-}" ]; then
-  grep -Fq "pid(s): [$filter_array]" <<<"$status" || die "PID filter was not applied"
-fi
-if [ "${CGROUPS:-0}" = 1 ]; then
-  grep -q "cgroups         recorded" <<<"$status" || die "cgroup recording was not applied"
-fi
-if [ "${STACKS:-0}" = 1 ]; then
-  grep -q "kernel stacks   recorded" <<<"$status" || die "stack recording was not applied"
-fi
-echo "daemon attached (pid $DAEMON_PID)"
 
+stop_daemon() {
+  kill -TERM "$DAEMON_PID" 2>/dev/null || true
+  wait "$DAEMON_PID" 2>/dev/null || true
+  DAEMON_PID=""
+}
+
+# Kernel drops so far: drops during the timed phase make the traced numbers
+# optimistic.
+kernel_drops() {
+  "$BLACKBOX" status | sed -n 's/^  kernel drops *\([0-9]*\).*/\1/p'
+}
+
+BASE_FILE=$WORK/baseline
 TRACED_FILE=$WORK/traced
-echo "traced (blackboxd collecting)…"
-"${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 4))" >/dev/null   # warm up, not measured
+DAEMON_TICKS=0
+TRACED_WALL=0
+KERNEL_DROPS=0
 
-TICKS_BEFORE=$(read_ticks "$DAEMON_PID")
-WALL_START=$(date +%s.%N)
-for i in $(seq 1 "$REPS"); do
+baseline_rep() {
+  local ns
   ns=$("${BENCH_CMD[@]}" "$SCENARIO" "$ROUNDS" | elapsed_ns)
-  echo "  rep $i: $ns ns"
+  echo "  baseline rep $1: $ns ns"
+  echo "$ns" >> "$BASE_FILE"
+}
+
+# One traced rep on the running daemon, adding up its CPU and wall time.
+traced_rep() {
+  local before after start end ns
+  before=$(read_ticks "$DAEMON_PID")
+  start=$(date +%s.%N)
+  ns=$("${BENCH_CMD[@]}" "$SCENARIO" "$ROUNDS" | elapsed_ns)
+  end=$(date +%s.%N)
+  after=$(read_ticks "$DAEMON_PID")
+  echo "  traced rep $1: $ns ns"
   echo "$ns" >> "$TRACED_FILE"
-done
-WALL_END=$(date +%s.%N)
-TICKS_AFTER=$(read_ticks "$DAEMON_PID")
+  DAEMON_TICKS=$((DAEMON_TICKS + after - before))
+  TRACED_WALL=$(awk -v a="$TRACED_WALL" -v s="$start" -v e="$end" 'BEGIN { printf "%.6f", a + e - s }')
+}
+
+if [ "${ALTERNATE:-0}" = 1 ]; then
+  # Baseline and traced reps take turns, so drift on a shared host lands on
+  # both sides instead of on whichever phase it happened to hit.
+  echo "alternating baseline (no daemon) and traced (blackboxd collecting)…"
+  "${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 4))" >/dev/null   # warm up, not measured
+  for i in $(seq 1 "$REPS"); do
+    baseline_rep "$i"
+    start_daemon
+    "${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 10))" >/dev/null   # warm up, not measured
+    traced_rep "$i"
+    KERNEL_DROPS=$((KERNEL_DROPS + $(kernel_drops)))
+    # The last daemon stays up for the perf count and the dump below.
+    if [ "$i" -lt "$REPS" ]; then stop_daemon; fi
+  done
+else
+  # -------------------------------------------------------------------------
+  # Baseline: no daemon.
+  # -------------------------------------------------------------------------
+  echo "baseline (no daemon)…"
+  "${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 4))" >/dev/null   # same warmup as traced
+  for i in $(seq 1 "$REPS"); do
+    baseline_rep "$i"
+  done
+
+  # -------------------------------------------------------------------------
+  # Traced: start the daemon, wait until the BPF program is attached.
+  # -------------------------------------------------------------------------
+  start_daemon
+  echo "daemon attached (pid $DAEMON_PID)"
+  echo "traced (blackboxd collecting)…"
+  "${BENCH_CMD[@]}" "$SCENARIO" "$((ROUNDS / 4))" >/dev/null   # warm up, not measured
+  for i in $(seq 1 "$REPS"); do
+    traced_rep "$i"
+  done
+  KERNEL_DROPS=$(kernel_drops)
+fi
+BASE_MED=$(median < "$BASE_FILE")
+BASE_MIN=$(sort -n "$BASE_FILE" | head -1)
 TRACED_MED=$(median < "$TRACED_FILE")
 TRACED_MIN=$(sort -n "$TRACED_FILE" | head -1)
 
@@ -201,20 +287,40 @@ DUMP="$WORK/dumps/traced.json"
 # ---------------------------------------------------------------------------
 # Report.
 # ---------------------------------------------------------------------------
-python3 - "$BASE_MED" "$TRACED_MED" "$BASE_MIN" "$TRACED_MIN" "$TICKS_BEFORE" "$TICKS_AFTER" "$WALL_START" "$WALL_END" "$CLK_TCK" <<'PY'
-import sys
-base, traced, bmin, tmin, tb, ta, ws, we, tick = (float(x) for x in sys.argv[1:10])
+export SCENARIO ROUNDS REPS FILTER_PIDS KERNEL_DROPS BASE_FILE TRACED_FILE RESULT_JSON ALTERNATE
+export BENCH_SOURCES="${SOURCES[*]}"
+python3 - "$BASE_MED" "$TRACED_MED" "$BASE_MIN" "$TRACED_MIN" "$DAEMON_TICKS" "$TRACED_WALL" "$CLK_TCK" <<'PY'
+import json, os, sys
+base, traced, bmin, tmin, ticks, wall, tick = (float(x) for x in sys.argv[1:8])
 overhead = (traced - base) / base * 100.0 if base else 0.0
 ohead_min = (tmin - bmin) / bmin * 100.0 if bmin else 0.0
-wall = we - ws
-cpu = (ta - tb) / tick
+cpu = ticks / tick
 pct = (cpu / wall * 100.0) if wall > 0 else 0.0
 print()
 print("results")
 print(f"  baseline         min {bmin/1e6:8.2f} ms   median {base/1e6:8.2f} ms")
 print(f"  traced           min {tmin/1e6:8.2f} ms   median {traced/1e6:8.2f} ms")
 print(f"  overhead         min {ohead_min:+8.2f} %   median {overhead:+8.2f} %")
-print(f"  daemon CPU        {cpu*1000:8.1f} ms over {wall:.2f} s wall = {pct:.2f}% of one core")
+print(f"  daemon CPU        {cpu*1000:8.1f} ms over {wall:.2f} s of traced reps = {pct:.2f}% of one core")
+if os.environ.get("RESULT_JSON"):
+    def reps(path):
+        with open(path) as f:
+            return [int(line) for line in f if line.strip()]
+    filter_pids = os.environ.get("FILTER_PIDS") or ""
+    result = {
+        "scenario": os.environ["SCENARIO"],
+        "rounds": int(os.environ["ROUNDS"]),
+        "filter_pids": [int(p) for p in filter_pids.replace(" ", "").split(",") if p],
+        "sources": os.environ.get("BENCH_SOURCES", "").split(),
+        "baseline_ns": reps(os.environ["BASE_FILE"]),
+        "traced_ns": reps(os.environ["TRACED_FILE"]),
+        "daemon_cpu_s": cpu,
+        "traced_wall_s": wall,
+        "kernel_drops": int(os.environ.get("KERNEL_DROPS") or 0),
+        "alternate": os.environ.get("ALTERNATE") == "1",
+    }
+    with open(os.environ["RESULT_JSON"], "w") as f:
+        json.dump(result, f)
 PY
 [ -n "$PERF_LINE" ] && echo "$PERF_LINE"
 echo

@@ -36,7 +36,7 @@ and reproduction steps. The release gate still requires a passing CI matrix.
 | Unprivileged daemon-to-CLI test (`blackboxd --no-bpf`) in CI | S |
 | Golden v1, v2 and v3 dumps from real releases; assert `report` and `--perfetto` render them. Done: `crates/cli/tests/fixtures/v{1,2,3}.json` from real captures (provenance in the fixtures README), rendered in both formats by `crates/cli/tests/golden.rs` | S |
 | Cross-check run-queue latency against `runqlat` and on-CPU time against `perf sched` on the same workload | M |
-| Re-measure PID-filter overhead with `scripts/bench.sh` | S |
+| Re-measure PID-filter overhead with `scripts/bench.sh`. Done: `filter_pids = [999999]` is one of the configurations the release pipeline benchmarks on all four kernels, each against its own untraced baseline, and the result is attached to every release; see [Release measurements](overhead.md#release-measurements) | S |
 
 Done when: every supported kernel loads the object in CI, and the latency
 distribution agrees with `runqlat` within a stated tolerance.
@@ -94,7 +94,14 @@ write, a full disk and a reboot are all tested.
   [compatibility.md](compatibility.md); a newer CLI now parses any older
   daemon's `status`, and an unknown request gets an error reply.
 - Published overhead and supported-kernel tables, measured by the release
-  pipeline.
+  pipeline. Done: the release workflow boots the packaged build on 5.15,
+  6.1, 6.8 and 7.0 (KVM, TCG labelled as such), runs the smoke test and the
+  `switch` and `cpu` benchmarks untraced, by default, with a PID filter
+  matching nothing and with each opt-in source alone, and attaches
+  `measurements.md` and `measurements.json` to the release with a summary
+  in its notes (`scripts/ci/measurements.py`, checked in PR CI against
+  recorded results). A kernel that fails its smoke test stops the release.
+  Measurement jobs read only; the publish job alone writes.
 - No open correctness bugs.
 
 ## Out of scope

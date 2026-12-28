@@ -132,6 +132,28 @@ events; the same loop in `/svc-b` must only appear as the cgroup-0
 neighbour of a kept switch. `status` must list `/later` as not present
 until it exists, and the dump must be schema 5.
 
+## Release tables
+
+Every release attaches `measurements.md` and `measurements.json`, built by
+[`scripts/ci/measurements.py`](../scripts/ci/measurements.py) from the
+release workflow's own VM boots of the packaged build:
+
+- **Supported kernels.** The smoke test above, booted once per kernel. The
+  guest prints one `BLACKBOX_RESULT` JSON line with the kernel release, the
+  hooks perf saw, the BPF programs the default configuration attached
+  (counted from the daemon's link and perf event descriptors) and each
+  opt-in source that `status` reported recording. `kernel-vm.sh` adds a
+  host line with the package booted and the verdict when `RESULTS` names a
+  file, also when the guest fails. A kernel without a passing smoke boot
+  fails the release.
+- **Overhead.** `kernel-vm.sh <kernel> bench` on each kernel; see
+  [Release measurements](overhead.md#release-measurements) for the method
+  and how to read it.
+
+Pull request CI uploads the same smoke result lines from its kernel matrix
+and checks the script against recorded results in
+`scripts/ci/testdata/` (`scripts/ci/test_measurements.py`).
+
 ## Independent measurements
 
 Timing checks run separately on KVM. Use a native `perf` binary with
