@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::dump::{add_ns, sum_ns, Dump};
+use crate::dump::{add_ns, sum_ns, Dump, Lifetimes};
 use crate::oncpu::{OnCpuSlice, TaskGap};
 
 /// How much detail to print.
@@ -45,12 +45,13 @@ pub fn render_report_with(dump: &Dump, opts: ReportOptions) -> String {
     if !dump.filter_tgids.is_empty() {
         process_totals(&mut out, &slices);
     }
-    top_consumers(&mut out, &slices, opts, filtered);
+    let lifetimes = dump.lifetimes();
+    top_consumers(&mut out, &slices, &lifetimes, opts, filtered);
     if dump.cgroups_recorded {
         cgroup_table(&mut out, dump, &slices, opts);
     }
-    runq_latency(&mut out, dump, opts);
-    gap_tables(&mut out, dump, opts);
+    runq_latency(&mut out, dump, &lifetimes, opts);
+    gap_tables(&mut out, dump, &lifetimes, opts);
     if dump.block_io_recorded {
         block_io_table(&mut out, dump);
     }
@@ -185,7 +186,11 @@ fn integrity(out: &mut String, dump: &Dump, slices: &[OnCpuSlice]) {
         );
     }
     if dump.window.truncated {
-        kv(out, "window", "truncated to configured maximum");
+        kv(
+            out,
+            "window",
+            "truncated by max_events: older history within max_seconds was discarded",
+        );
     }
     // The window spans both event streams. On a busy machine the event cap can
     // leave a fraction of a second of switches next to many seconds of (rare)
@@ -235,7 +240,13 @@ fn process_totals(out: &mut String, slices: &[OnCpuSlice]) {
     out.push('\n');
 }
 
-fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, filtered: bool) {
+fn top_consumers(
+    out: &mut String,
+    slices: &[OnCpuSlice],
+    lifetimes: &Lifetimes,
+    opts: ReportOptions,
+    filtered: bool,
+) {
     rule(out, "top cpu consumers");
     // A filtered recording only observes time for the selected tasks.
     // Otherwise include idle in the denominator and report it separately.
@@ -255,10 +266,12 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, f
     };
 
     // Slices are chronological, so a task that exec'd is named by the
-    // program it became, not the shell it was forked as.
-    let mut totals: HashMap<(u32, u32), (&str, u64)> = HashMap::new();
+    // program it became, not the shell it was forked as. A pid handed to a
+    // new task within the window is a separate row.
+    let mut totals: HashMap<(u32, u32, usize), (&str, u64)> = HashMap::new();
     for s in slices.iter().filter(|s| !s.is_idle()) {
-        let e = totals.entry((s.tgid, s.pid)).or_insert((&s.comm, 0));
+        let owner = lifetimes.at(s.pid, s.start_ns);
+        let e = totals.entry((s.tgid, s.pid, owner)).or_insert((&s.comm, 0));
         e.0 = &s.comm;
         add_ns(&mut e.1, s.duration_ns());
     }
@@ -282,7 +295,7 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, f
             pct_of(idle_ns)
         ));
     }
-    for ((tgid, tid), comm, ns) in rows.iter().take(opts.top) {
+    for ((tgid, tid, _), comm, ns) in rows.iter().take(opts.top) {
         let task = task_label(*tgid, *tid);
         let comm = printable(comm);
         out.push_str(&format!(
@@ -366,7 +379,7 @@ fn cgroup_table(out: &mut String, dump: &Dump, slices: &[OnCpuSlice], opts: Repo
 /// Run-queue latency as measured in BPF: for every switch-in, how long the
 /// task had been runnable. This is the distribution `runqlat` shows, and the
 /// one number that answers "was the box starved for CPU?".
-fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
+fn runq_latency(out: &mut String, dump: &Dump, lifetimes: &Lifetimes, opts: ReportOptions) {
     if dump.events.is_empty() {
         return;
     }
@@ -390,7 +403,8 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
         }
         let w = u64::from(e.runq_ns);
         waits.push(w);
-        let t = per_task.entry((e.next_tgid, e.next_pid)).or_insert((
+        let owner = lifetimes.at(e.next_pid, e.ts_ns);
+        let t = per_task.entry((e.next_tgid, e.next_pid, owner)).or_insert((
             e.next_comm.as_str(),
             0u64,
             0u64,
@@ -454,7 +468,7 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
     out.push_str("  most time waiting for a cpu\n\n");
     let mut rows: Vec<_> = per_task.into_iter().collect();
     rows.sort_by_key(|(pid, t)| (Reverse(t.1), *pid));
-    for ((tgid, tid), (comm, total, count, worst)) in rows.iter().take(opts.top) {
+    for ((tgid, tid, _), (comm, total, count, worst)) in rows.iter().take(opts.top) {
         let task = task_label(*tgid, *tid);
         let comm = printable(comm);
         out.push_str(&format!(
@@ -486,14 +500,14 @@ pub(crate) fn percentile(sorted: &[u64], pct: f64) -> u64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
+fn gap_tables(out: &mut String, dump: &Dump, lifetimes: &Lifetimes, opts: ReportOptions) {
     #[derive(Default)]
     struct Blocked<'a> {
         comm: &'a str,
         total_ns: u64,
         uninterruptible_ns: u64,
     }
-    let mut totals: HashMap<(u32, u32), Blocked> = HashMap::new();
+    let mut totals: HashMap<(u32, u32, usize), Blocked> = HashMap::new();
     let mut runnable = Vec::new();
     // stack id -> (blocked ns, gaps, ns per task)
     let mut by_stack: ByStack = HashMap::new();
@@ -513,7 +527,8 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
         if gap.runnable {
             runnable.push(gap);
         } else {
-            let row = totals.entry((gap.tgid, gap.pid)).or_default();
+            let owner = lifetimes.at(gap.pid, gap.end_ns);
+            let row = totals.entry((gap.tgid, gap.pid, owner)).or_default();
             row.comm = gap.comm;
             add_ns(&mut row.total_ns, gap.duration_ns());
             if state == Some(crate::event::TASK_UNINTERRUPTIBLE) {
@@ -558,7 +573,7 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
         out.push_str("  none recorded\n\n");
         return;
     }
-    for ((tgid, tid), row) in rows.iter().take(opts.top) {
+    for ((tgid, tid, _), row) in rows.iter().take(opts.top) {
         let task = task_label(*tgid, *tid);
         let comm = printable(row.comm);
         out.push_str(&format!("  {:>10}  {task} {comm}", fmt_dur(row.total_ns)));
@@ -827,17 +842,21 @@ pub(crate) fn kv(out: &mut String, k: &str, v: &str) {
 }
 
 /// Human-readable duration, switching unit so the number stays short.
+///
+/// Each unit starts where the one below would round up to it, so 999.96 ms
+/// prints as `1.00s` rather than `1000.0ms`. The thresholds are integers so
+/// the choice is exact at the boundaries.
 pub fn fmt_dur(ns: u64) -> String {
     let s = ns as f64 / 1e9;
-    if s >= 100.0 {
+    if ns >= 99_950_000_000 {
         format!("{s:.0}s")
-    } else if s >= 10.0 {
+    } else if ns >= 9_995_000_000 {
         format!("{s:.1}s")
-    } else if s >= 1.0 {
+    } else if ns >= 999_950_000 {
         format!("{s:.2}s")
-    } else if s >= 0.001 {
+    } else if ns >= 999_500 {
         format!("{:.1}ms", s * 1e3)
-    } else if s >= 0.000_001 {
+    } else if ns >= 1_000 {
         format!("{:.0}us", s * 1e6)
     } else if ns > 0 {
         // Sub-microsecond intervals are real and show up in scheduler data.
@@ -1378,6 +1397,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rounding_up_to_a_unit_boundary_moves_to_the_next_unit() {
+        // Each value rounds up to the next unit's first number at the
+        // current precision, and prints in that unit instead.
+        assert_eq!(fmt_dur(999_960_000), "1.00s");
+        assert_eq!(fmt_dur(999_600), "1.0ms");
+        assert_eq!(fmt_dur(9_996_000_000), "10.0s");
+        assert_eq!(fmt_dur(99_960_000_000), "100s");
+        // Just below each boundary keeps the smaller unit.
+        assert_eq!(fmt_dur(999_940_000), "999.9ms");
+        assert_eq!(fmt_dur(999_400), "999us");
+        assert_eq!(fmt_dur(9_994_000_000), "9.99s");
+        assert_eq!(fmt_dur(99_940_000_000), "99.9s");
+        assert_eq!(fmt_dur(999), "999ns");
+        assert_eq!(fmt_dur(1_000), "1us");
+    }
+
+    #[test]
     fn sub_microsecond_durations_do_not_render_as_zero() {
         // Scheduler slices land in this range routinely, and "0us" would read
         // as no activity rather than a very short interval.
@@ -1441,6 +1477,128 @@ pub(crate) mod tests {
         assert!(sec.contains("1 exec, 1 exit"), "got:\n{sec}");
         assert!(sec.contains("/usr/bin/psql"), "got:\n{sec}");
         assert!(sec.contains("exit:  psql (pid 42"), "got:\n{sec}");
+    }
+
+    /// A thread-only trace in which pid 50 exits and the pid is handed to a
+    /// new task, which the lifecycle stream shows as a fork of child 50.
+    fn reused_pid() -> Dump {
+        use crate::lifecycle::{LifecycleEvent, LifecycleKind};
+        let named = |mut e: DumpEvent, prev: &str, next: &str| {
+            e.prev_comm = prev.into();
+            e.next_comm = next.into();
+            e
+        };
+        let mut d = dump(
+            vec![
+                DumpEvent {
+                    runq_ns: 4_000_000,
+                    ..named(ev(0, 0, 0, 50, 0), "swapper/0", "old")
+                },
+                named(ev(NS, 0, 50, 0, 0x10), "old", "swapper/0"),
+                // The new owner waited 1 ms after its wakeup.
+                DumpEvent {
+                    runq_ns: 1_000_000,
+                    ..named(ev(3 * NS, 0, 0, 50, 0), "swapper/0", "new")
+                },
+                named(ev(4 * NS, 0, 50, 0, 1), "new", "swapper/0"),
+                DumpEvent {
+                    runq_ns: 2_000_000,
+                    ..named(ev(6 * NS, 0, 0, 50, 0), "swapper/0", "new")
+                },
+                named(ev(7 * NS, 0, 50, 0, 1), "new", "swapper/0"),
+            ],
+            8 * NS,
+        );
+        d.runq_measured = true;
+        let life = |ts_ns, kind, pid, peer_pid, comm: &str| LifecycleEvent {
+            tgid: 0,
+            ts_ns,
+            kind,
+            pid,
+            peer_pid,
+            value: 0,
+            comm: comm.into(),
+            name: String::new(),
+            argv: crate::lifecycle::Argv::default(),
+            argv_truncated: false,
+        };
+        d.lifecycle = vec![
+            life(NS, LifecycleKind::Exit, 50, 0, "old"),
+            life(2 * NS, LifecycleKind::Fork, 7, 50, "new"),
+        ];
+        d.overhead.lifecycle_recorded = 2;
+        d
+    }
+
+    #[test]
+    fn a_reused_pid_is_two_rows_in_the_cpu_ranking() {
+        let r = render_report(&reused_pid());
+        let top = section(&r, "top cpu consumers", "run-queue latency");
+        assert!(top.contains("1.00s  pid 50       old"), "got:\n{top}");
+        assert!(top.contains("2.00s  pid 50       new"), "got:\n{top}");
+        assert!(!top.contains("3.00s"), "got:\n{top}");
+    }
+
+    #[test]
+    fn a_reused_pid_keeps_its_owners_apart_in_waits_and_blocked_time() {
+        let r = render_report(&reused_pid());
+        let waits = section(&r, "most time waiting", "longest scheduler delays");
+        assert!(
+            waits.contains("3.0ms  pid 50       new  (2 waits"),
+            "got:\n{waits}"
+        );
+        assert!(
+            waits.contains("4.0ms  pid 50       old  (1 waits"),
+            "got:\n{waits}"
+        );
+        // The old owner's death and the new owner's birth are not one sleep.
+        let blocked = section(&r, "most blocked time", "process lifecycle");
+        assert!(
+            blocked.contains("2.00s  pid 50       new"),
+            "got:\n{blocked}"
+        );
+        assert!(!blocked.contains("old"), "got:\n{blocked}");
+    }
+
+    /// Documented behaviour (docs/operations.md, "Reading a dump"): the
+    /// switch stream has no hotplug events, so a CPU taken offline looks
+    /// like one that went idle and stayed idle. Its last idle slice runs to
+    /// the window end. Task totals are exact; only idle shares grow.
+    #[test]
+    fn an_offline_cpus_idle_slice_runs_to_the_window_end() {
+        let d = dump(
+            vec![
+                ev(0, 0, 0, 1, 0),
+                ev(0, 1, 0, 2, 0),
+                // CPU 1 goes offline: its last switch is to the idle task.
+                ev(2 * NS, 1, 2, 0, 1),
+            ],
+            10 * NS,
+        );
+        let slices = d.slices();
+        let idle: Vec<_> = slices.iter().filter(|s| s.is_idle()).collect();
+        assert_eq!(idle.len(), 1);
+        assert_eq!(
+            (idle[0].cpu, idle[0].start_ns, idle[0].end_ns),
+            (1, 2 * NS, 10 * NS)
+        );
+
+        let r = render_report_with(
+            &d,
+            ReportOptions {
+                per_cpu: true,
+                ..Default::default()
+            },
+        );
+        let top = section(&r, "top cpu consumers", "run-queue latency");
+        assert!(top.contains("cpu busy 60.0%, idle 40.0%"), "got:\n{top}");
+        assert!(top.contains("10.0s  pid 1 "), "got:\n{top}");
+        assert!(top.contains("2.00s  pid 2 "), "got:\n{top}");
+        let per_cpu = section(&r, "per-cpu", "\n\n");
+        assert!(
+            per_cpu.contains("cpu 1         2.00s busy   20.0%"),
+            "got:\n{per_cpu}"
+        );
     }
 
     #[test]

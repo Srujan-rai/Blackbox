@@ -152,8 +152,11 @@ pub struct WindowInfo {
     /// Width of the retained window, which may be shorter than the configured
     /// maximum if the daemon started recently.
     pub span_ns: u64,
-    /// True when the retained history hit a cap, meaning events were lost and
-    /// any aggregate below is a lower bound rather than a complete picture.
+    /// True when `max_events` pushed out records from inside the
+    /// `max_seconds` window, so the window is shorter than the time cap
+    /// alone would have kept. Records older than `max_seconds` leave as the
+    /// window slides; that is not truncation. In a dump rebuilt by
+    /// `blackbox recover`, true when the journal missed records.
     pub truncated: bool,
 }
 
@@ -204,6 +207,27 @@ pub struct BlockDevice {
     pub dev: u32,
     /// Kernel name such as `nvme0n1` or `sda2`; `None` if it went away.
     pub name: Option<String>,
+}
+
+/// Fork times of each thread ID the lifecycle stream saw created. Linux
+/// hands out pids cyclically, so a fork-heavy host can reuse one within a
+/// window; without lifecycle events (or after they were lost) every pid has
+/// one owner.
+pub(crate) struct Lifetimes {
+    forks: std::collections::HashMap<u32, Vec<u64>>,
+}
+
+impl Lifetimes {
+    /// 0 for the owner already present when the window began, then one
+    /// more for each recorded fork that created `pid` at or before `ts_ns`.
+    /// The fork tracepoint fires before the child first runs, and the old
+    /// owner was running before it, so a slice's start, a switch-in or a
+    /// gap's end all place correctly.
+    pub(crate) fn at(&self, pid: u32, ts_ns: u64) -> usize {
+        self.forks
+            .get(&pid)
+            .map_or(0, |times| times.partition_point(|&t| t <= ts_ns))
+    }
 }
 
 /// One complete dump.
@@ -394,6 +418,21 @@ impl Dump {
             )
             .map(move |gap| (gap, previous))
         })
+    }
+
+    /// Which owner of each thread ID held it at a given time, so per-task
+    /// totals do not merge two tasks that held the same pid in one window.
+    pub(crate) fn lifetimes(&self) -> Lifetimes {
+        let mut forks: std::collections::HashMap<u32, Vec<u64>> = Default::default();
+        for life in &self.lifecycle {
+            if life.kind == crate::LifecycleKind::Fork {
+                forks.entry(life.peer_pid).or_default().push(life.ts_ns);
+            }
+        }
+        for times in forks.values_mut() {
+            times.sort_unstable();
+        }
+        Lifetimes { forks }
     }
 
     /// Off-CPU gaps implied by the event stream, longest first.

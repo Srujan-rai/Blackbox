@@ -299,6 +299,8 @@ pub struct LifecycleRing {
     max_events: usize,
     max_duration_ns: u64,
     evicted: u64,
+    /// Newest timestamp the count cap pushed out, if it ever did.
+    capped_ns: Option<u64>,
     /// Records ever pushed: a cursor for incremental readers (the journal).
     pushed: u64,
 }
@@ -310,6 +312,7 @@ impl LifecycleRing {
             max_events: max_events.max(1),
             max_duration_ns: max_seconds.saturating_mul(1_000_000_000),
             evicted: 0,
+            capped_ns: None,
             pushed: 0,
         }
     }
@@ -317,7 +320,9 @@ impl LifecycleRing {
     /// Make room before pushing so a full ring never doubles its allocation.
     pub fn push(&mut self, ev: LifecycleEvent) {
         if self.events.len() == self.max_events {
-            self.events.pop_front();
+            if let Some(old) = self.events.pop_front() {
+                self.capped_ns = self.capped_ns.max(Some(old.ts_ns));
+            }
             self.evicted += 1;
         }
         self.evict_before(ev.ts_ns.saturating_sub(self.max_duration_ns));
@@ -343,6 +348,14 @@ impl LifecycleRing {
 
     pub fn evicted(&self) -> u64 {
         self.evicted
+    }
+
+    /// Newest timestamp `max_events` ever pushed out. Time-based eviction is
+    /// the window sliding and is not counted: a dump is truncated only when
+    /// this falls inside its `max_seconds` window, i.e. the count cap cut
+    /// history the time cap would have kept.
+    pub fn capped_ns(&self) -> Option<u64> {
+        self.capped_ns
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &LifecycleEvent> {

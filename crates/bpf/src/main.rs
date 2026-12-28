@@ -204,6 +204,9 @@ fn listed(count: u32, pid: u32, peer: u32) -> bool {
 /// measured. LRU so a task that vanishes without being switched in (an exit
 /// we missed) can never fill the map: the oldest entries simply age out.
 /// 32k entries cover every runnable task on any realistic machine at once.
+/// The daemon adds 256 per possible CPU at load time (`RUNQ_PER_CPU` in
+/// crates/daemon/src/bpf.rs): CPUs hold free nodes of a common LRU map in
+/// private batches, so it evicts before it is full.
 const RUNQ_ENTRIES: u32 = 1 << 15;
 
 #[map]
