@@ -81,6 +81,10 @@ pub struct BpfConfig {
     /// stack walk per blocking switch. Works machine-wide, with
     /// `filter_tgids` or with `filter_cgroups`, not with `filter_pids`.
     pub stacks: bool,
+    /// Record the issue-to-completion latency of every block I/O request,
+    /// per device. Off by default. Device-wide: the pid and cgroup filters
+    /// do not apply, since requests complete in interrupt context.
+    pub block_io: bool,
 }
 
 impl BpfConfig {
@@ -867,6 +871,9 @@ mod tests {
     fn cgroups_are_off_by_default_and_exclude_thread_filters() {
         assert!(!Config::default().bpf.cgroups);
         assert!(!Config::default().bpf.stacks, "stacks are opt-in");
+        assert!(!Config::default().bpf.block_io, "block I/O is opt-in");
+        let c = Config::from_toml("[bpf]\nblock_io = true\nfilter_pids = [4]").unwrap();
+        assert!(c.validate().is_ok() && c.bpf.block_io);
         assert!(Config::from_toml("[bpf]\nstacks = true")
             .unwrap()
             .validate()

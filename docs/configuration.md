@@ -41,6 +41,7 @@ timestamped_names = true
 # filter_cgroups = ["/system.slice/nginx.service"]  # or only these cgroups
 # cmdlines     = false         # keep exec arguments (may contain secrets)
 # stacks       = false         # kernel stack of every task that blocks
+# block_io     = false         # latency of every block I/O request
 
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
@@ -222,6 +223,30 @@ It uses the process hooks, so it works machine-wide, with `filter_tgids`
 or with `filter_cgroups`, not with `filter_pids`. Its cost is a stack walk
 per blocking switch; measure with `STACKS=1 scripts/bench.sh` before
 enabling it on a busy host.
+
+## Block I/O latency
+
+Set `[bpf].block_io = true` to record the issue-to-completion time of every
+block request. The report gains a `block i/o latency` table with count,
+bytes, p50, p99 and max per device and operation, so a `psi_io` dump shows
+which disk was slow and whether reads, writes or flushes were:
+
+```text
+  device         op          count      bytes       p50       p99       max
+  nvme0n1        read         5120    80.0MiB     110us     1.9ms      14ms
+  nvme0n1        write         904    31.2MiB     160us      38ms      41ms
+  nvme0n1        flush          12         0B     1.2ms     9.8ms     9.8ms
+```
+
+Latency starts when the request is issued to the driver, so time spent
+queued in the block layer before that is not included. Requests issued
+before the daemon attached are skipped. Completions are kept in a window
+with the same `max_events`/`max_seconds` caps as the scheduler history.
+
+Block I/O is device-wide: requests complete in interrupt context, so
+`filter_pids`, `filter_tgids` and `filter_cgroups` do not apply to it. It
+works with all of them. A kernel without readable block tracepoint formats
+logs why and records everything else.
 
 ## PID filter
 

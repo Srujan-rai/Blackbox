@@ -76,6 +76,10 @@ pub struct StatusInfo {
     /// Stacks not kept because the daemon's table was full of live ones.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub stacks_dropped: u64,
+    /// Whether block I/O latency is being recorded (`[bpf].block_io`, and
+    /// the block tracepoints attached).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub block_io: bool,
     /// `[bpf].filter_cgroups`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_scope: Option<Box<CgroupScope>>,
@@ -153,6 +157,7 @@ mod tests {
                 cmdlines: false,
                 stacks: false,
                 stacks_dropped: 0,
+                block_io: false,
                 cgroup_scope: None,
             }
             .into(),

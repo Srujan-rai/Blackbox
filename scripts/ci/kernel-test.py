@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 import ctypes
 import json
+import mmap
 import os
 from pathlib import Path
 import struct
@@ -310,8 +311,63 @@ def stacks():
     print("Kernel stacks passed:", len(stacks), "distinct stacks")
 
 
+def block_io():
+    # Direct I/O to a loop device over a tmpfs file goes through the block
+    # layer like any disk: each request must appear with its latency.
+    if not Path("/dev/loop-control").exists() and Path("/loop.ko").exists():
+        subprocess.run(["insmod", "/loop.ko"], check=True)
+    for _ in range(50):
+        if Path("/dev/loop0").exists():
+            break
+        time.sleep(0.1)
+    image = Path("/tmp/disk.img")
+    with image.open("wb") as f:
+        f.truncate(16 << 20)
+    subprocess.run(["losetup", "/dev/loop0", str(image)], check=True)
+    config = Path("/tmp/block.toml")
+    config.write_text("[bpf]\nblock_io = true\n")
+    blocks = 64
+    try:
+        with recording("--config", config) as status:
+            assert "block i/o       latency recorded" in status, status
+            buf = mmap.mmap(-1, 4096)  # page-aligned, as O_DIRECT requires
+            buf.write(b"b" * 4096)
+            fd = os.open("/dev/loop0", os.O_RDWR | os.O_DIRECT)
+            try:
+                for i in range(blocks):
+                    os.pwritev(fd, [buf], i * 4096)
+                os.fsync(fd)
+                for i in range(blocks):
+                    os.preadv(fd, [buf], i * 4096)
+            finally:
+                os.close(fd)
+            time.sleep(0.3)
+            path = "/tmp/block.json"
+            cli("dump", "-o", path)
+    finally:
+        subprocess.run(["losetup", "-d", "/dev/loop0"], check=False)
+    dump = json.loads(Path(path).read_text())
+    assert dump["block_io_recorded"], "block I/O not recorded"
+    names = {d["dev"]: d.get("name") for d in dump["block_devices"]}
+    ios = [e for e in dump["block_io"] if names.get(e["dev"]) == "loop0"]
+    reads = [e for e in ios if e["rwbs"].startswith("R")]
+    writes = [e for e in ios if "W" in e["rwbs"] and e["nr_sector"]]
+    # Requests may be merged, never multiplied; all bytes must be there.
+    for kind, done in (("read", reads), ("write", writes)):
+        assert sum(e["nr_sector"] for e in done) * 512 >= blocks * 4096, (kind, done)
+        assert all(0 < e["latency_ns"] < 10**9 for e in done), done
+    report = cli("report", path)
+    section = report.split("block i/o latency")[1].split("\n\n\n")[0]
+    assert "loop0" in section and "read" in section and "write" in section, report
+    assert any(l.split()[1:3] == ["write", str(blocks)] for l in section.splitlines()
+               if l.strip().startswith("loop0")), section
+    print("\n".join(section.splitlines()[:8]))
+    print("Block I/O passed:", len(reads), "reads and", len(writes), "writes on loop0")
+
+
 smoke()
 if mode == "smoke":
+    block_io()
     stacks()
     cmdlines()
     process_scope()

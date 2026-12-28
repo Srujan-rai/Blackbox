@@ -225,6 +225,7 @@ fn handle_client(
                     cmdlines: rt.config().bpf.cmdlines,
                     stacks: rt.config().bpf.stacks,
                     stacks_dropped: rt.stacks_dropped(),
+                    block_io: rt.block_io_active(),
                     cgroup_scope: (!rt.config().bpf.filter_cgroups.is_empty()).then(|| {
                         Box::new(blackbox_core::ipc::CgroupScope {
                             paths: rt.config().bpf.filter_cgroups.clone(),

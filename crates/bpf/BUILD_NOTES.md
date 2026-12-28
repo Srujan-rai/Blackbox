@@ -62,6 +62,14 @@ takes from `sched_wakeup`'s format file into `WAKEUP_LAYOUT` (default 24).
 The wire struct's last 4 bytes are `runq_ns`, an explicit field rather than
 padding, so the value userspace reads is always defined.
 
+`block_rq_issue` / `block_rq_complete` (`[bpf].block_io`) read `dev` at 8,
+`sector` at 16, `nr_sector` at 24 and, on completion, `error` at 28; these
+agree on 5.15, 6.1, 6.8 and 7.0. `rwbs` does not: it is `char[8]` at 32
+through 6.8 and `char[10]` at 34 on 7.0, after a new `ioprio`, so the
+daemon parses its offset from `block_rq_complete`'s format into
+`BLOCK_LAYOUT` and the program copies its first 8 bytes. Without a
+readable format file block I/O is not recorded.
+
 The `DROPS` counter and the run-queue wait use `wrapping_add` /
 `saturating_sub` and explicit clamps, never `+=` or `-`: the BPF profile has
 overflow checks on, and a checked operation drags in a panic path the verifier
