@@ -507,6 +507,54 @@ def journal():
     print("Journal passed:", len(dump["events"]), "switches recovered after SIGKILL")
 
 
+def wait_for(predicate, what, tries=150):
+    for _ in range(tries):
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.1)
+    raise AssertionError(what)
+
+
+def status_with(text):
+    status = cli("status")
+    return status if text in status else None
+
+
+def hook():
+    # The post-dump hook gets the dump path and its environment, and a hook
+    # that hangs is killed at its timeout together with what it started.
+    work = Path("/tmp/hook")
+    work.mkdir(mode=0o755)
+    script = work / "ship.sh"
+    script.write_text(f"""#!/bin/sh
+{{ for a in "$@"; do echo "arg=$a"; done; env; grep '^Cap' /proc/self/status; }} > {work}/out.tmp
+mv {work}/out.tmp {work}/out
+if [ -e {work}/hang ]; then sleep 60 & echo $! > {work}/sleeper; wait; fi
+""")
+    script.chmod(0o755)
+    config = Path("/tmp/hook.toml")
+    config.write_text(f'[dump]\ndir = "{work}/dumps"\n'
+                      f'[hook]\ncommand = ["{script}", "--flag"]\ntimeout_ms = 1000\n')
+    with recording("--config", str(config)) as status:
+        assert f"post-dump hook    {script} --flag" in status, status
+        cli("dump")
+        status = wait_for(lambda: status_with("exited with status 0"), "the hook never finished")
+        [dump] = list((work / "dumps").glob("blackbox-*.json"))
+        lines = (work / "out").read_text().splitlines()
+        assert lines[:2] == ["arg=--flag", f"arg={dump}"], lines
+        assert f"BLACKBOX_DUMP_PATH={dump}" in lines and "BLACKBOX_TRIGGER=manual" in lines
+        assert not any(l.startswith(("HOME=", "BLACKBOX_BPF_OBJECT=")) for l in lines), lines
+        (work / "hang").touch()
+        cli("dump")
+        status = wait_for(lambda: status_with("1000 ms timeout"), "the hanging hook was not killed")
+        print("\n".join(status.split("post-dump hook")[1].splitlines()[:4]))
+        sleeper = (work / "sleeper").read_text().strip()
+        stat = Path(f"/proc/{sleeper}/stat")
+        assert not stat.exists() or ") Z" in stat.read_text(), "the hook's child survived"
+    print("Hook passed")
+
+
 CAP_DAC_READ_SEARCH, CAP_SYSLOG, CAP_PERFMON, CAP_BPF = 2, 34, 38, 39
 SERVICE_CAPS = (CAP_BPF, CAP_PERFMON, CAP_DAC_READ_SEARCH, CAP_SYSLOG)
 
@@ -630,6 +678,13 @@ def check_service_user(uid, config):
         assert dumps and os.stat(dumps[0]).st_uid == uid
         assert os.stat(dumps[0]).st_mode & 0o777 == 0o600
         trace = json.loads(dumps[0].read_text())
+        # The hook runs as the service user, without the daemon's ambient
+        # capabilities.
+        caps_file = Path(f"/tmp/state-{uid}/hook-caps")
+        text = wait_for(lambda: caps_file.exists() and caps_file.read_text(),
+                        "the service user's hook never ran")
+        sets = dict(line.split(":\t") for line in text.splitlines())
+        assert all(int(sets[k], 16) == 0 for k in ("CapInh", "CapPrm", "CapEff", "CapAmb")), sets
         assert any(e["next_pid"] == child.pid for e in trace["events"])
         kinds = {e["kind"] for e in trace["lifecycle"]
                  if child.pid in (e["pid"], e.get("peer_pid"))}
@@ -654,7 +709,14 @@ def capabilities_with(uid, tracefs_mode):
     print("tracefs mode", oct(tracefs_mode), "perf_event_paranoid", paranoid,
           "kptr_restrict", sysctl("kptr_restrict"))
     config = Path("/tmp/caps.toml")
-    config.write_text(f'[dump]\ndir = "/tmp/state-{uid}/dumps"\n[bpf]\nstacks = true\n')
+    hook_script = Path("/tmp/hook-caps.sh")
+    hook_script.write_text(f"""#!/bin/sh
+grep '^Cap' /proc/self/status > /tmp/state-{uid}/hook-caps.tmp
+mv /tmp/state-{uid}/hook-caps.tmp /tmp/state-{uid}/hook-caps
+""")
+    hook_script.chmod(0o755)
+    config.write_text(f'[dump]\ndir = "/tmp/state-{uid}/dumps"\n[bpf]\nstacks = true\n'
+                      f'[hook]\ncommand = ["{hook_script}"]\n')
     if not check_service_user(uid, config):
         # The documented way out on such kernels.
         print("perf_event_paranoid", paranoid, "refuses CAP_PERFMON here; retrying at 2")
@@ -719,6 +781,7 @@ if mode == "smoke":
     os.chown("/", 0, 0)
     os.chmod("/", 0o755)
     journal()
+    hook()
     capabilities()
     irq_time()
     block_io()

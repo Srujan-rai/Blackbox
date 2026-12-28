@@ -361,6 +361,7 @@ fn handle_client(
                         })
                     }),
                     journal: rt.journal_status().cloned().map(Box::new),
+                    hook: rt.hook_status().cloned().map(Box::new),
                 }
                 .into(),
             )
@@ -651,6 +652,26 @@ fn main() -> anyhow::Result<()> {
     // must not be silently replaced by defaults.
     let config = Config::load(&cli.config)?;
     config.validate()?;
+    if let Some(program) = config.hook.program() {
+        let owner = geteuid().as_raw();
+        blackbox_core::hook::check_program(program, owner)
+            .map_err(|why| anyhow::anyhow!("invalid configuration: hook.command: {why}"))?;
+    }
+    // Before any thread exists, so every thread (and the hook they start)
+    // inherits empty ambient and inheritable sets.
+    match blackboxd::hook::drop_inheritable_caps() {
+        Ok(()) => {}
+        Err(why) if config.hook.enabled() => {
+            return Err(anyhow::anyhow!("{why}; refusing to run [hook] with them"))
+        }
+        Err(why) => eprintln!("blackboxd: {why}"),
+    }
+    if config.hook.enabled() {
+        eprintln!(
+            "blackboxd: after each dump running {:?} (timeout {} ms)",
+            config.hook.command, config.hook.timeout_ms
+        );
+    }
 
     install_signal_handlers()?;
 
@@ -732,6 +753,8 @@ fn main() -> anyhow::Result<()> {
     for worker in workers {
         let _ = worker.join();
     }
+    // A hook still running is killed within one tick of the stop flag.
+    blackboxd::hook::shutdown();
     let _ = fs::remove_file(&socket_path);
     if cli.socket.is_none() {
         let _ = fs::remove_file(PID_PATH);

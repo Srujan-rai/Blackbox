@@ -16,6 +16,7 @@ pub mod diff;
 pub mod dump;
 pub mod event;
 pub mod history;
+pub mod hook;
 pub mod hostinfo;
 pub mod ipc;
 pub mod irq;

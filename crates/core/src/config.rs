@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::history::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_SECONDS};
+use crate::hook::HookConfig;
 use crate::latency::{LatencyConfig, MAX_P99_MS};
 use crate::psi::{AvgWindow, PressureTrigger, Resource};
 
@@ -40,6 +41,7 @@ pub struct Config {
     pub bpf: BpfConfig,
     pub ipc: IpcConfig,
     pub journal: JournalConfig,
+    pub hook: HookConfig,
 }
 
 /// Smallest and largest `[journal].segment_bytes`.
@@ -669,6 +671,9 @@ impl Config {
         }
         // Checked even when disabled, like `[latency]`.
         self.journal.validate()?;
+        // The program file itself is checked by the daemon, which knows its
+        // own uid (`hook::check_program`).
+        self.hook.validate().map_err(ConfigError::Invalid)?;
         Ok(())
     }
 
@@ -733,10 +738,34 @@ mod tests {
     }
 
     #[test]
+    fn hook_is_off_by_default_and_validated() {
+        assert!(!Config::default().hook.enabled());
+        let c = Config::from_toml(
+            "[hook]\ncommand = [\"/usr/local/bin/ship-dump\", \"--host\", \"x\"]\n\
+             timeout_ms = 5000\n",
+        )
+        .unwrap();
+        assert!(c.hook.enabled() && c.validate().is_ok());
+        assert_eq!(c.hook.timeout_ms, 5000);
+        assert!(Config::from_toml("[hook]\ncmd = [\"/bin/true\"]\n").is_err());
+        // A shell string is not an argv.
+        assert!(Config::from_toml("[hook]\ncommand = \"/bin/true\"\n").is_err());
+        for bad in [
+            "command = [\"true\"]",
+            "timeout_ms = 0",
+            "timeout_ms = 3600000",
+        ] {
+            let c = Config::from_toml(&format!("[hook]\n{bad}\n")).unwrap();
+            assert!(c.validate().is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
     fn the_annotated_example_config_loads_and_matches_the_journal_defaults() {
         let c = Config::from_toml(include_str!("../../../examples/config.toml")).unwrap();
         assert!(c.validate().is_ok());
         assert_eq!(c.journal, JournalConfig::default());
+        assert_eq!(c.hook, HookConfig::default());
     }
 
     #[test]

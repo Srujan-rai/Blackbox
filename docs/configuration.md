@@ -54,6 +54,10 @@ timestamped_names = true
 # max_bytes         = 268435456  # 256 MiB disk budget for all segments
 # segment_bytes     = 16777216   # 16 MiB per segment file
 # flush_interval_ms = 1000       # 100..=60000; a crash loses at most this much
+
+[hook]
+# command    = ["/usr/local/bin/ship-dump", "--to", "backup"]  # dump path appended
+# timeout_ms = 30000           # 100..=600000; the process group is killed after it
 ```
 
 ## Triggers
@@ -340,6 +344,50 @@ blackbox report /tmp/incident.json
 - If records leave the in-memory window faster than one flush interval
   (`max_events` reached within a second), status shows `records missed`:
   lower `flush_interval_ms` or raise `max_events`.
+
+## Post-dump hook
+
+Off by default. With `[hook].command` set, the daemon runs that command
+after every dump it writes (PSI, OOM, latency and manual dumps, including
+`blackbox dump -o`), with the dump's absolute path appended as the last
+argument. `blackbox recover` runs no hook: it needs no daemon.
+
+```toml
+[hook]
+command    = ["/usr/local/bin/ship-dump", "--to", "backup"]
+timeout_ms = 30000
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `command` | `[]` (off) | Program and arguments as an array. Never passed to a shell: no quoting, globbing, `$VAR` or `;` is interpreted. The program must be an absolute path. At most 64 entries. |
+| `timeout_ms` | `30000` | How long a run may take. At the timeout its whole process group gets `SIGKILL`. 100 to 600000. |
+
+- The program file must be a regular, executable file owned by root or by
+  the daemon's user and not writable by group or others, and so must every
+  directory above it (sticky ones like `/tmp` excepted from the writability
+  rule). Symlinks are resolved first and the target is what runs. This is
+  checked at startup, where a failure is a configuration error, and again
+  before every run, where a failure is counted and logged.
+- The environment is exactly `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  `BLACKBOX_DUMP_PATH` (the dump's absolute path), `BLACKBOX_TRIGGER` (the
+  trigger reason, like `psi_cpu`, `oom` or `manual`) and, when the trigger has
+  one, `BLACKBOX_TRIGGER_DETAIL`. Nothing else of the daemon's environment
+  is passed on. The working directory is `/`, stdin is `/dev/null`.
+- The first 4 KiB of stdout and of stderr are logged on one line each, with
+  newlines and control characters escaped. The rest is counted, not kept.
+- It runs on its own thread, after the dump is complete and with no lock
+  held: recording, triggers and the control socket never wait for it. One
+  runs at a time. A dump that finishes while the previous hook still runs
+  does not queue another: it is counted as skipped. Keep the hook quick, or
+  have it hand the path to something else, if dumps can come in bursts.
+- A failing, refused or killed hook never affects the daemon or the dump.
+  `blackbox status` shows the command, runs, failures, skips and how the
+  last run ended. When the daemon stops, a running hook is killed.
+- It runs with the daemon's user and, under the systemd unit, inside its
+  sandbox, but without its capabilities: see
+  [security.md](security.md#post-dump-hook). For an example that copies dumps
+  off the host, see [operations.md](operations.md#shipping-dumps-off-the-host).
 
 ## Dumps on disk
 

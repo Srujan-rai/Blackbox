@@ -135,6 +135,53 @@ window, so treat it like the dump directory.
   addresses reach the disk.
 - `blackbox recover` writes its dump `0600`.
 
+## Post-dump hook
+
+`[hook].command` (off by default) is a program the daemon starts after every
+dump. It runs as the daemon's user: root if the daemon runs as root, the
+`blackbox` user under the systemd unit. Treat configuring it like adding a
+root cron job, and keep the program as simple as the job allows.
+
+- **No shell.** The command is an argv array; the dump path is one more
+  argument. Nothing is interpreted, so a dump path or trigger detail can
+  never become shell syntax.
+- **No capabilities.** Under the systemd unit the daemon's capabilities
+  are ambient, and an unprivileged `execve` keeps ambient capabilities. The
+  daemon clears its ambient and inheritable sets at startup, before any
+  thread exists (its own effective and permitted sets are untouched, and it
+  never executes anything else), and refuses to run the hook if
+  `/proc/thread-self/status` still shows an ambient capability. A hook
+  under the unit therefore runs as the plain `blackbox` user with no
+  capabilities. A daemon running as root starts a root hook with root's
+  capabilities.
+- **The program file is trusted only if only root or the daemon can change
+  it.** It must be a regular executable file owned by root or the daemon's
+  user and not writable by group or others, and every directory above it
+  must be owned by root or the daemon's user and not writable by group or
+  others unless sticky. Symlinks are resolved and the target is executed.
+  Checked at startup (a configuration error) and before every run (a
+  refused run, logged and counted), so a file loosened later is not run.
+  An interpreter named by a `#!` line is not checked: point it at a system
+  interpreter such as `/bin/sh`.
+- **Minimal environment.** Only `PATH` (fixed), `BLACKBOX_DUMP_PATH`,
+  `BLACKBOX_TRIGGER` and `BLACKBOX_TRIGGER_DETAIL`; nothing else of the
+  daemon's environment. Working directory `/`, stdin `/dev/null`.
+- **Bounded.** One hook at a time, in its own process group, killed with
+  everything left in that group at `timeout_ms` and at daemon shutdown, and
+  always reaped. A process that leaves the group (`setsid`) is not tracked.
+- **Untrusted output.** The first 4 KiB of stdout and of stderr go to the
+  daemon's log on one line each, with newlines, terminal escapes and
+  invisible characters escaped, so a hook cannot forge log lines or drive
+  the terminal of whoever reads the log.
+- **Sandbox.** Under the systemd unit the hook inherits the unit's sandbox:
+  no network (`PrivateNetwork=yes`), a read-only file system except
+  `/run/blackbox` and `/var/lib/blackbox`, and `NoNewPrivileges=yes`, so
+  setuid programs such as `sudo` do not gain privileges.
+  [operations.md](operations.md#shipping-dumps-off-the-host) shows how to
+  ship dumps without loosening it.
+- The dump the hook receives is the `0600` file the daemon wrote, readable
+  by the hook because it runs as the same user.
+
 ## Honest output
 
 Dumps carry their own completeness counters (evictions and kernel drops), so a

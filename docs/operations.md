@@ -281,6 +281,58 @@ blackbox report /root/incident.json
 - Output is written atomically, mode `0600`. Without `-o` it goes to
   `blackbox-recovered-<ms>.json` in the current directory.
 
+## Shipping dumps off the host
+
+`[hook]` ([configuration](configuration.md#post-dump-hook)) runs a local
+command after every dump, with the dump's path as its last argument. The
+daemon itself never uses the network; the hook decides where dumps go.
+
+A root-owned script that copies each dump to a log host:
+
+```sh
+#!/bin/sh
+# /usr/local/bin/ship-dump: argv is [--to HOST, dump path]
+set -eu
+host=$2
+dump=$3
+exec scp -q -o BatchMode=yes -o ConnectTimeout=10 \
+    -i /etc/blackbox/ship_key "$dump" "blackbox@$host:incoming/"
+```
+
+```toml
+[hook]
+command    = ["/usr/local/bin/ship-dump", "--to", "logs.example.internal"]
+timeout_ms = 60000
+```
+
+```sh
+sudo install -o root -g root -m 0755 ship-dump /usr/local/bin/ship-dump
+sudo systemctl restart blackboxd
+sudo blackbox dump && blackbox status    # "post-dump hook" shows the last run
+```
+
+The systemd unit has no network (`PrivateNetwork=yes`,
+`RestrictAddressFamilies=AF_UNIX`), and the hook inherits that, so under it
+either keep the hook local or let the network in with a drop-in
+(`systemctl edit blackboxd`):
+
+```ini
+[Service]
+PrivateNetwork=no
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+```
+
+The key must be readable by the `blackbox` user. Alternatively keep the
+unit as it is and let the hook only hand the path on, for example by
+copying the dump into a spool directory under `/var/lib/blackbox` that a
+separate, networked service uploads.
+
+One hook runs at a time: a dump that finishes while the previous upload is
+still going is counted as `skipped` in `status`, and stays in the dump
+directory. The hook's output is logged with control characters escaped,
+and a hook still running at `timeout_ms` is killed with everything it
+started.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
@@ -300,6 +352,8 @@ blackbox report /root/incident.json
 
 | `blackbox stop` says the daemon is still listening | A worker is stuck joining; the daemon's own deadline is the poll timeout. Check `/var/log/blackbox/blackboxd.log`, then signal the pid from the PID file (`sudo kill $(cat /run/blackbox/blackboxd.pid)`). |
 | `status` shows the journal `FAILING` | The journal directory is unwritable or the disk is full. Recording continues in memory, the journal retries every flush, and on a full disk it deletes its oldest segment and lowers its budget to what fitted. Free space or fix the directory; the line clears on the next successful flush. |
+| `status` shows the hook `not run: ...` | The program file failed its checks before that run: it, or a directory above it, became writable by group or others or changed owner. Fix the permissions; the next dump runs it again. |
+| `status` shows hook runs `skipped while busy` | Dumps finished while the previous hook still ran. Make the hook quicker (hand the path on instead of uploading), or lower `timeout_ms`. |
 | `status` shows `records missed` | Records left the in-memory window before a flush copied them. Lower `flush_interval_ms` or raise `max_events`. |
 | `blackbox stop` fails because the daemon is unreachable | The daemon is already down (confirmed by `blackbox status`), or only reachable on a socket path this CLI cannot see. It is not running — no cleanup is needed. |
 

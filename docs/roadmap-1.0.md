@@ -82,7 +82,7 @@ write, a full disk and a reboot are all tested.
 |---|---|
 | Final dump schema and config keys, documented as stable | S |
 | Metrics as a node_exporter textfile (run-queue percentiles, drops) | S |
-| Post-dump hook: run a local command with the dump path | S |
+| Post-dump hook: run a local command with the dump path. Done: opt-in `[hook]`, an argv array with no shell, the dump path appended and a four-variable environment, program file checked at startup and before each run, one at a time with overlapping dumps counted as skipped, process group killed at `timeout_ms`, no ambient capabilities passed on, output capped and escaped in the log, shown in `blackbox status`; tested unprivileged and in the kernel VMs as root and as the service user | S |
 | `blackbox diff` between a normal and an incident dump. Done: `blackbox diff BASELINE INCIDENT`, every rate per second of its own window, tasks matched by name, new and gone rows ranked by change, CPU, scheduler delay, run-queue latency per CPU, blocked time by stack, block I/O and interrupt time; warns about different hosts, scope, missing sources, short windows and drops; checked by the kernel VM smoke test | S/M |
 | deb and rpm packages | M |
 | Fuzz the dump reader and the socket request parser | M |
