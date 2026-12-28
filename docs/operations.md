@@ -265,6 +265,12 @@ The report's per-task rows (CPU, run-queue waits and blocked time) start a
 new row at each recorded fork of that pid, so the two tasks appear as two
 rows with the same pid. A lost or evicted fork event joins them again.
 
+Idle shares come from the idle task's slices, and a CPU's last slice runs
+to the window end. The switch stream has no CPU hotplug events, so a CPU
+taken offline inside the window looks like a CPU that went idle and stayed
+idle: its offline time counts as idle in `cpu busy` and in the `--per-cpu`
+table. Task times are not affected.
+
 Open the Perfetto file by dragging it onto <https://ui.perfetto.dev/>.
 Lifecycle events appear there as instant markers on each process's track.
 

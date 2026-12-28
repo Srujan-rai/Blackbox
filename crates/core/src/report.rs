@@ -1556,6 +1556,47 @@ pub(crate) mod tests {
         assert!(!blocked.contains("old"), "got:\n{blocked}");
     }
 
+    /// Documented behaviour (docs/operations.md, "Reading a dump"): the
+    /// switch stream has no hotplug events, so a CPU taken offline looks
+    /// like one that went idle and stayed idle. Its last idle slice runs to
+    /// the window end. Task totals are exact; only idle shares grow.
+    #[test]
+    fn an_offline_cpus_idle_slice_runs_to_the_window_end() {
+        let d = dump(
+            vec![
+                ev(0, 0, 0, 1, 0),
+                ev(0, 1, 0, 2, 0),
+                // CPU 1 goes offline: its last switch is to the idle task.
+                ev(2 * NS, 1, 2, 0, 1),
+            ],
+            10 * NS,
+        );
+        let slices = d.slices();
+        let idle: Vec<_> = slices.iter().filter(|s| s.is_idle()).collect();
+        assert_eq!(idle.len(), 1);
+        assert_eq!(
+            (idle[0].cpu, idle[0].start_ns, idle[0].end_ns),
+            (1, 2 * NS, 10 * NS)
+        );
+
+        let r = render_report_with(
+            &d,
+            ReportOptions {
+                per_cpu: true,
+                ..Default::default()
+            },
+        );
+        let top = section(&r, "top cpu consumers", "run-queue latency");
+        assert!(top.contains("cpu busy 60.0%, idle 40.0%"), "got:\n{top}");
+        assert!(top.contains("10.0s  pid 1 "), "got:\n{top}");
+        assert!(top.contains("2.00s  pid 2 "), "got:\n{top}");
+        let per_cpu = section(&r, "per-cpu", "\n\n");
+        assert!(
+            per_cpu.contains("cpu 1         2.00s busy   20.0%"),
+            "got:\n{per_cpu}"
+        );
+    }
+
     #[test]
     fn lifecycle_section_is_absent_when_there_are_no_events() {
         assert!(!render_report(&sample()).contains("process lifecycle"));
