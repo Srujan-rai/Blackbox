@@ -47,6 +47,13 @@ timestamped_names = true
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
 #                              # status is always open. false = any local user.
+
+[journal]
+# enabled           = false    # keep the window on disk too, for crash recovery
+# dir               = "/var/lib/blackbox/journal"
+# max_bytes         = 268435456  # 256 MiB disk budget for all segments
+# segment_bytes     = 16777216   # 16 MiB per segment file
+# flush_interval_ms = 1000       # 100..=60000; a crash loses at most this much
 ```
 
 ## Triggers
@@ -292,6 +299,47 @@ kernel-side `FILTER` map before any tracepoint attaches.
 The tracepoints still fire either way. What the filter removes is the ingest,
 decode and history cost, which is most of the daemon's CPU (see
 [overhead.md](overhead.md)).
+
+## Journal
+
+Off by default. With `[journal].enabled = true` the daemon also appends the
+history window to disk, so the last window survives a daemon crash, a
+`kill -9`, an OOM kill of the daemon itself, or a reboot. After one, rebuild
+a dump from the files alone, with no daemon running:
+
+```sh
+sudo blackbox recover -o /tmp/incident.json   # reads [journal].dir from the config
+blackbox report /tmp/incident.json
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Write the journal. |
+| `dir` | `/var/lib/blackbox/journal` | Absolute path. Created mode `0700`; refused if it is a symlink or writable by group or others. |
+| `max_bytes` | `268435456` (256 MiB) | Budget for all segment files together. At least `2 * segment_bytes`, at most 1 TiB. |
+| `segment_bytes` | `16777216` (16 MiB) | A segment is closed at this size and the next one started. 64 KiB to 1 GiB. |
+| `flush_interval_ms` | `1000` | How often new records are copied out, appended and `fdatasync`ed. 100 to 60000. A crash loses at most the newest interval. |
+
+- The journal holds what the window holds: every switch, lifecycle event and
+  enabled source (`stacks`, `block_io`, `irq`, cgroup paths). Stacks are
+  symbolised before they are written, so a journal never carries raw kernel
+  addresses.
+- When the budget is reached the oldest segment is deleted. Each switch
+  costs 92 bytes on disk, so at 100k switches/s the default budget holds
+  about 28 s: raise `max_bytes` (or narrow the scope with a filter) to keep a
+  full `max_seconds` window on a busy host. `blackbox recover` rebuilds at
+  most `max_seconds` by default; `--all` keeps everything on disk.
+- Cost: one copy of the new records under the runtime lock per flush (the
+  same kind of copy a dump makes, but only of the increment), and one
+  sequential append plus `fdatasync` per flush on its own thread.
+- A failure (unwritable directory, full disk) never stops recording. It is
+  logged once, shown as `FAILING` in `blackbox status`, and retried every
+  flush. On a full disk the oldest segment is deleted and the budget is
+  lowered to what fitted, for the rest of the run, so the journal keeps the
+  newest history in the space there is.
+- If records leave the in-memory window faster than one flush interval
+  (`max_events` reached within a second), status shows `records missed`:
+  lower `flush_interval_ms` or raise `max_events`.
 
 ## Dumps on disk
 

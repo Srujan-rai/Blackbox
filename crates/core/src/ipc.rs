@@ -86,6 +86,40 @@ pub struct StatusInfo {
     /// `[bpf].filter_cgroups`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_scope: Option<Box<CgroupScope>>,
+    /// The on-disk journal (`[journal]`), when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<Box<JournalStatus>>,
+}
+
+/// What the journal thread last reported.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JournalStatus {
+    pub dir: String,
+    /// Bytes in the journal's own segment files right now.
+    pub bytes: u64,
+    pub max_bytes: u64,
+    pub segments: u64,
+    /// Wall-clock nanoseconds up to which records are on disk: when the
+    /// last successful flush copied them.
+    #[serde(default)]
+    pub last_flush_unix_ns: Option<u64>,
+    /// Records appended since the daemon started.
+    #[serde(default)]
+    pub records_written: u64,
+    /// Records that left the in-memory window before a flush could copy
+    /// them (the window is smaller than one flush interval of traffic).
+    #[serde(default)]
+    pub records_missed: u64,
+    /// Flushes that failed; their records are not on disk.
+    #[serde(default)]
+    pub flushes_failed: u64,
+    /// Frames too large to keep (over the reader's frame limit or half the
+    /// budget); their records are not on disk.
+    #[serde(default)]
+    pub frames_skipped: u64,
+    /// The current failure, cleared by the next successful flush.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// The cgroup filter as the daemon sees it now.
@@ -163,12 +197,21 @@ mod tests {
                 block_io: false,
                 irq: false,
                 cgroup_scope: None,
+                journal: Some(Box::new(JournalStatus {
+                    dir: "/var/lib/blackbox/journal".into(),
+                    bytes: 4096,
+                    error: Some("disk full".into()),
+                    ..Default::default()
+                })),
             }
             .into(),
         );
         let text = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<Response>(&text).unwrap() {
             Response::Status(s) => {
+                let journal = s.journal.as_deref().unwrap();
+                assert_eq!(journal.bytes, 4096);
+                assert_eq!(journal.error.as_deref(), Some("disk full"));
                 assert_eq!(s.pid, Some(42));
                 assert_eq!(s.switch_span_ns, Some(250_000_000));
                 assert_eq!(s.events_dropped_kernel, 1);

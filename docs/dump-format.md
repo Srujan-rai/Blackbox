@@ -7,7 +7,7 @@ the machine it came from.
 
 | Field | Contents |
 |---|---|
-| `trigger` | `reason` (`manual`, `psi_cpu`, `psi_memory`, `psi_io`, `oom`, `runq_latency`) and a human-readable `detail` |
+| `trigger` | `reason` (`manual`, `psi_cpu`, `psi_memory`, `psi_io`, `oom`, `runq_latency`, or `recovered` for a dump rebuilt from the journal by `blackbox recover`) and a human-readable `detail` |
 | `window` | monotonic and wall-clock endpoints, span, and `truncated` when a cap was hit |
 | `overhead` | `events_recorded`, `events_evicted` (the window's own backpressure), `events_dropped_kernel`, `lifecycle_recorded`, `lifecycle_evicted`, `lifecycle_dropped_kernel` |
 | `host` | hostname, kernel release, boot id, uptime at dump time |

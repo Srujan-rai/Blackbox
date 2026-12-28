@@ -2,6 +2,7 @@ mod blockdev;
 pub mod bpf;
 mod cgroupfs;
 pub mod collect;
+pub mod journal;
 pub mod runtime;
 mod task_layout;
 

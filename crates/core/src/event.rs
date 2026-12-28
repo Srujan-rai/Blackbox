@@ -302,7 +302,7 @@ pub fn comm_to_str(bytes: &[u8; COMM_LEN]) -> &str {
 /// forges a report line. Control characters, and invisible characters that
 /// reorder or hide text, are shown as Rust-style escapes. Dumps keep the
 /// original; only text output goes through this.
-pub(crate) fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
     fn unsafe_char(c: char) -> bool {
         c.is_control()
             || matches!(c,

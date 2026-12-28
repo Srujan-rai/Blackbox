@@ -17,6 +17,7 @@ pub mod history;
 pub mod hostinfo;
 pub mod ipc;
 pub mod irq;
+pub mod journal;
 pub mod latency;
 pub mod lifecycle;
 pub mod oncpu;

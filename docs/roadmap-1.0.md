@@ -69,7 +69,7 @@ each one on and off.
 
 | Item | Effort |
 |---|---|
-| Optional on-disk rolling journal with a fixed disk budget, written outside the runtime lock, so history survives a daemon crash or restart | L |
+| Optional on-disk rolling journal with a fixed disk budget, written outside the runtime lock, so history survives a daemon crash or restart. Done: opt-in `[journal]`, CRC-framed segments with a byte budget, its own thread, `blackbox recover` rebuilds a dump from the files alone; torn writes, corrupt frames, a full disk, symlinks and boot changes unit-tested, `kill -9` plus recovery and a full tmpfs tested in the kernel VMs | L |
 | Control socket that serves clients concurrently. Done: a thread per connection, 32 in all and 4 per unprivileged user, dumps serialised, bounded wait on shutdown | S/M |
 | Run under systemd with `CAP_BPF` and `CAP_PERFMON` instead of root | M |
 

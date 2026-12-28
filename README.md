@@ -80,6 +80,10 @@ longest scheduler delays
   (`io_schedule` under `filemap_fault`, `pipe_read`, `futex_wait`).
 - **Command lines, if you want them.** `cmdlines = true` keeps each exec's
   arguments (opt-in, since arguments can hold secrets).
+- **Survives its own crash.** With [`[journal]`](docs/configuration.md#journal)
+  enabled the window is also appended to disk within a fixed budget, and
+  `blackbox recover` rebuilds the last window after a `kill -9` or a reboot,
+  with no daemon running.
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with
   hysteresis (no dump storms), an OOM-kill trigger, an optional run-queue
   latency trigger, or `blackbox dump` on demand.
@@ -174,6 +178,7 @@ conservative sandbox (`NoNewPrivileges`, `ProtectSystem`, `ProtectHome`).
 | `blackbox dump [-o FILE]` | Write a trace now, to the dump directory or `FILE` |
 | `blackbox report FILE [--perfetto] [--top N] [--per-cpu]` | Text report, or Perfetto JSON |
 | `blackbox stop` | Shut down cleanly: workers joined, socket and PID file removed |
+| `blackbox recover [--dir DIR] [-o FILE] [--all] [--list]` | Rebuild a dump from the on-disk journal, no daemon needed |
 
 `blackboxd` itself takes `--config PATH` and `--no-bpf` (status and triggers
 only, handy for development).
@@ -260,15 +265,15 @@ Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md)
 
 ## Limitations
 
-- **History only while running.** A stall that kills `blackboxd` leaves a
-  short or empty window.
+- **History only while running**, unless `[journal]` is enabled: then a
+  stall that kills `blackboxd` loses at most the last flush interval.
 - **Busy hosts shorten the window.** At ~500k switches/s the default 250k
   events cover ~0.5 s. Raise `max_events` or use a PID filter.
 - **15-character names.** You get the kernel `comm` and a truncated exec path,
   not full command lines.
 - **Needs BTF** (`CONFIG_DEBUG_INFO_BTF`).
-- **Not yet:** block I/O latency events, cgroup scoping, on-disk history
-  across restarts.
+- **Not yet:** a journal that outlives a full disk at its configured size
+  (it shrinks to what fits).
 
 ## Documentation
 

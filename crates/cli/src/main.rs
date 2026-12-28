@@ -58,6 +58,33 @@ enum Cmd {
         #[arg(long)]
         per_cpu: bool,
     },
+    /// Rebuild a dump from the on-disk journal, with no daemon running
+    /// (after a crash, kill or reboot)
+    Recover {
+        /// Journal directory. Defaults to `[journal].dir` from --config.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Config file to read the journal directory from
+        #[arg(long, default_value = "/etc/blackbox/config.toml")]
+        config: PathBuf,
+        /// Where to write the dump (replaced if it exists). Defaults to
+        /// blackbox-recovered-<ms>.json in the current directory.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Recover this boot (default: the newest segment's)
+        #[arg(long)]
+        boot: Option<String>,
+        /// Recover one daemon run only, as shown by --list
+        #[arg(long)]
+        run: Option<String>,
+        /// Keep everything on disk for that boot, not just the configured
+        /// history window
+        #[arg(long)]
+        all: bool,
+        /// List the segments and what they hold instead of recovering
+        #[arg(long)]
+        list: bool,
+    },
 }
 
 // Explicit sockets must never fall back to a system daemon, even during stop.
@@ -316,6 +343,123 @@ fn print_status(info: StatusInfo) {
         (Some(reason), None) => println!("last trigger      {reason}"),
         _ => println!("last trigger      none yet"),
     }
+    print_journal(&info);
+}
+
+fn print_journal(info: &StatusInfo) {
+    let Some(j) = &info.journal else { return };
+    println!();
+    println!("journal           {}", j.dir);
+    println!(
+        "  on disk         {} bytes in {} segment(s), budget {}",
+        j.bytes, j.segments, j.max_bytes
+    );
+    match j.last_flush_unix_ns {
+        Some(ts) => println!("  on disk up to   unix {ts}ns"),
+        None => println!("  last flush      none yet"),
+    }
+    println!("  records written {}", j.records_written);
+    if j.records_missed > 0 {
+        println!(
+            "  records missed  {} (left memory before a flush; lower flush_interval_ms)",
+            j.records_missed
+        );
+    }
+    if let Some(err) = &j.error {
+        println!("  FAILING         {err}");
+    }
+    if j.frames_skipped > 0 {
+        println!(
+            "  skipped frames  {} too large to keep (their records are not on disk)",
+            j.frames_skipped
+        );
+    }
+    if j.flushes_failed > 0 {
+        println!(
+            "  failed flushes  {} (their records are not on disk)",
+            j.flushes_failed
+        );
+    }
+}
+
+/// Write `dump` to `target` atomically, owner-only: the journal and the
+/// dump both hold every process name on the host.
+fn write_private(target: &Path, dump: &Dump) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = target
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} has no file name", target.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| anyhow::anyhow!("creating {}: {e}", tmp.display()))?;
+    let written = (|| -> Result<()> {
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, &file);
+        serde_json::to_writer_pretty(&mut out, dump)?;
+        out.flush()?;
+        drop(out);
+        file.sync_all()?;
+        fs::rename(&tmp, target)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn unix_text(ns: u64) -> String {
+    format!(
+        "unix {}.{:03}s",
+        ns / 1_000_000_000,
+        ns % 1_000_000_000 / 1_000_000
+    )
+}
+
+fn list_journal(dir: &Path) -> Result<()> {
+    let segments = blackbox_core::journal::summarize(dir)
+        .map_err(|e| anyhow::anyhow!("reading {}: {e}", dir.display()))?;
+    if segments.is_empty() {
+        println!("no journal segments in {}", dir.display());
+        return Ok(());
+    }
+    for s in segments {
+        let name = s.path.file_name().unwrap_or_default().to_string_lossy();
+        match (&s.header, &s.error) {
+            (_, Some(err)) => println!("{name}  unreadable: {err}"),
+            (None, None) => println!("{name}  {} bytes, no readable header", s.bytes),
+            (Some(h), None) => {
+                println!(
+                    "{name}  {} bytes  boot {}  run {}  {} records in {} batches{}{}{}",
+                    s.bytes,
+                    // From files on disk: escape like any other text.
+                    blackbox_core::event::printable(&h.host.boot_id),
+                    blackbox_core::event::printable(&h.run_id),
+                    s.records,
+                    s.batches,
+                    s.last_unix_ns
+                        .map(|ns| format!(", last {}", unix_text(ns)))
+                        .unwrap_or_default(),
+                    if s.corrupt_frames > 0 {
+                        format!(", {} corrupt frame(s) skipped", s.corrupt_frames)
+                    } else {
+                        String::new()
+                    },
+                    if s.torn_tail { ", torn tail" } else { "" },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -403,6 +547,56 @@ fn main() -> Result<()> {
                 println!(
                     "{}",
                     render_report_with(&dump, ReportOptions { top, per_cpu })
+                );
+            }
+        }
+        Cmd::Recover {
+            dir,
+            config,
+            output,
+            boot,
+            run,
+            all,
+            list,
+        } => {
+            let dir = match dir {
+                Some(dir) => dir,
+                None => blackbox_core::Config::load(&config)?.journal.dir,
+            };
+            if list {
+                return list_journal(&dir);
+            }
+            let opts = blackbox_core::journal::RecoverOptions {
+                boot_id: boot,
+                run_id: run,
+                all,
+            };
+            let recovered =
+                blackbox_core::journal::recover(&dir, &opts).map_err(|e| anyhow::anyhow!(e))?;
+            let dump = &recovered.dump;
+            let target = output.unwrap_or_else(|| {
+                PathBuf::from(format!(
+                    "blackbox-recovered-{}.json",
+                    dump.generated_unix_ns / 1_000_000
+                ))
+            });
+            write_private(&target, dump)?;
+            println!("recovered dump written to {}", target.display());
+            println!(
+                "  boot {}, {} segment(s) used, {} skipped",
+                recovered.boot_id, recovered.segments_used, recovered.segments_skipped
+            );
+            println!(
+                "  {} switches, {} lifecycle events over {:.3}s, last written {}",
+                dump.events.len(),
+                dump.lifecycle.len(),
+                dump.window.span_ns as f64 / 1e9,
+                unix_text(dump.generated_unix_ns)
+            );
+            if recovered.torn_tails > 0 || recovered.corrupt_frames > 0 {
+                println!(
+                    "  ignored {} torn tail(s) and {} corrupt frame(s)",
+                    recovered.torn_tails, recovered.corrupt_frames
                 );
             }
         }

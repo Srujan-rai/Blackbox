@@ -39,6 +39,77 @@ pub struct Config {
     pub dump: DumpConfig,
     pub bpf: BpfConfig,
     pub ipc: IpcConfig,
+    pub journal: JournalConfig,
+}
+
+/// Smallest and largest `[journal].segment_bytes`.
+pub const MIN_JOURNAL_SEGMENT_BYTES: u64 = 64 * 1024;
+pub const MAX_JOURNAL_SEGMENT_BYTES: u64 = 1 << 30;
+/// Largest `[journal].max_bytes` (1 TiB): a guard against a unit typo.
+pub const MAX_JOURNAL_BYTES: u64 = 1 << 40;
+
+/// The optional on-disk rolling journal (`[journal]`): the history window,
+/// appended to disk in small increments so it survives a daemon crash.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JournalConfig {
+    /// Off by default: it writes every recorded event to disk.
+    pub enabled: bool,
+    /// Directory for segment files, created `0700`. Must be absolute, and
+    /// must not be a symlink or writable by group or others.
+    pub dir: PathBuf,
+    /// Disk budget for all segments together. The oldest segment is deleted
+    /// before a write would exceed it. At least two segments.
+    pub max_bytes: u64,
+    /// Size at which a segment is closed and the next one started.
+    pub segment_bytes: u64,
+    /// How often new records are copied out and appended (and fdatasynced).
+    /// A crash loses at most this much of the newest history.
+    pub flush_interval_ms: u64,
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: PathBuf::from("/var/lib/blackbox/journal"),
+            max_bytes: 256 << 20,
+            segment_bytes: 16 << 20,
+            flush_interval_ms: 1000,
+        }
+    }
+}
+
+impl JournalConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+        if !self.dir.is_absolute() {
+            return invalid(format!(
+                "journal.dir {} must be an absolute path",
+                self.dir.display()
+            ));
+        }
+        if !(MIN_JOURNAL_SEGMENT_BYTES..=MAX_JOURNAL_SEGMENT_BYTES).contains(&self.segment_bytes) {
+            return invalid(format!(
+                "journal.segment_bytes {} outside {MIN_JOURNAL_SEGMENT_BYTES}..={MAX_JOURNAL_SEGMENT_BYTES}",
+                self.segment_bytes
+            ));
+        }
+        if self.max_bytes < 2 * self.segment_bytes || self.max_bytes > MAX_JOURNAL_BYTES {
+            return invalid(format!(
+                "journal.max_bytes {} must be at least twice journal.segment_bytes ({}) and at \
+                 most {MAX_JOURNAL_BYTES}",
+                self.max_bytes, self.segment_bytes
+            ));
+        }
+        if !(100..=60_000).contains(&self.flush_interval_ms) {
+            return invalid(format!(
+                "journal.flush_interval_ms {} outside 100..=60000",
+                self.flush_interval_ms
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Where to find the compiled BPF object (`blackbox-bpf.o`) and how to scope
@@ -596,6 +667,8 @@ impl Config {
                     .into(),
             ));
         }
+        // Checked even when disabled, like `[latency]`.
+        self.journal.validate()?;
         Ok(())
     }
 
@@ -633,6 +706,37 @@ mod tests {
         }
         let c = Config::from_toml("[latency]\np99_ms = 4294\n").unwrap();
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn journal_is_off_by_default_and_validated() {
+        assert!(!Config::default().journal.enabled);
+        let c = Config::from_toml(
+            "[journal]\nenabled = true\ndir = \"/tmp/j\"\nmax_bytes = 1048576\n\
+             segment_bytes = 65536\nflush_interval_ms = 250\n",
+        )
+        .unwrap();
+        assert!(c.journal.enabled);
+        assert!(c.validate().is_ok());
+        assert!(Config::from_toml("[journal]\nbudget = 1\n").is_err());
+        for bad in [
+            "dir = \"relative\"",
+            "segment_bytes = 1024",
+            "max_bytes = 65536\nsegment_bytes = 65536",
+            "max_bytes = 2199023255552",
+            "flush_interval_ms = 10",
+            "flush_interval_ms = 600000",
+        ] {
+            let c = Config::from_toml(&format!("[journal]\n{bad}\n")).unwrap();
+            assert!(c.validate().is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn the_annotated_example_config_loads_and_matches_the_journal_defaults() {
+        let c = Config::from_toml(include_str!("../../../examples/config.toml")).unwrap();
+        assert!(c.validate().is_ok());
+        assert_eq!(c.journal, JournalConfig::default());
     }
 
     #[test]
