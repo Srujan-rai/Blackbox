@@ -186,7 +186,11 @@ fn integrity(out: &mut String, dump: &Dump, slices: &[OnCpuSlice]) {
         );
     }
     if dump.window.truncated {
-        kv(out, "window", "truncated to configured maximum");
+        kv(
+            out,
+            "window",
+            "truncated by max_events: older history within max_seconds was discarded",
+        );
     }
     // The window spans both event streams. On a busy machine the event cap can
     // leave a fraction of a second of switches next to many seconds of (rare)

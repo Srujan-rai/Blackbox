@@ -26,9 +26,9 @@ ways:
 - `history.max_events` — a hard memory cap, and
 - `history.max_seconds` — a width cap.
 
-The first cap reached limits the window. A dump records whether either stream
-has evicted any events (`window.truncated`) and the cumulative eviction count
-for each stream.
+The first cap reached limits the window. A dump records whether
+`max_events` cut either stream short of `max_seconds` (`window.truncated`)
+and the cumulative eviction count for each stream.
 
 Lifecycle events get their own bounded window (`LifecycleRing`) with the same
 two caps. They are orders of magnitude rarer than context switches, so in

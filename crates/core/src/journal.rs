@@ -1396,7 +1396,10 @@ pub fn rebuild(
         host,
         last.unix_ns,
         clock_offset_ns,
-        overhead.events_evicted > 0 || overhead.lifecycle_evicted > 0,
+        // Records older than the window are the window sliding. Records the
+        // count cap pushed out before a flush copied them are holes the
+        // journal cannot place in time, so they mark the dump.
+        sum(|c| c.events_missed) > 0 || sum(|c| c.lifecycle_missed) > 0,
     );
     dump.runq_measured = last.runq_measured;
     if irq_recorded {
@@ -2072,7 +2075,8 @@ mod tests {
         w.append(&batch(5_000, 100));
         let rec = recover(&dir, &RecoverOptions::default()).unwrap();
         assert!(rec.dump.events.iter().all(|e| e.ts_ns >= 5_099 - 1_000));
-        assert!(rec.dump.window.truncated);
+        // Older records fell outside the window; nothing inside it is missing.
+        assert!(!rec.dump.window.truncated);
         let rec = recover(
             &dir,
             &RecoverOptions {
@@ -2082,6 +2086,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec.dump.events.len(), 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_missed_before_a_flush_mark_the_recovered_window() {
+        let dir = tmpdir("missed");
+        let mut w = JournalWriter::new(dir.clone(), 1 << 20, 64 << 10, header("b"));
+        let mut b = batch(0, 100);
+        b.meta.counters.events_missed = 3;
+        w.append(&b);
+        let rec = recover(&dir, &RecoverOptions::default()).unwrap();
+        assert!(rec.dump.window.truncated);
+        assert_eq!(rec.dump.overhead.events_evicted, 3);
         let _ = fs::remove_dir_all(&dir);
     }
 

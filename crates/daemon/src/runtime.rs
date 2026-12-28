@@ -148,6 +148,8 @@ pub struct Capture {
     kernel_drops: u64,
     lifecycle_evicted: u64,
     lifecycle_kernel_drops: u64,
+    /// Newest switch or lifecycle record `max_events` pushed out.
+    capped_ns: Option<u64>,
     host: HostSnapshot,
     generated_unix_ns: u64,
     clock_offset_ns: i64,
@@ -212,9 +214,10 @@ impl Capture {
             self.host,
             self.generated_unix_ns,
             self.clock_offset_ns,
-            // Eviction means a configured cap let events fall out of the
-            // window, which is exactly what `truncated` promises to report.
-            overhead.events_evicted > 0 || overhead.lifecycle_evicted > 0,
+            // Truncated means `max_events` cut history from inside the
+            // `max_seconds` window. Records older than the window left
+            // because it slid, which every long-running daemon does.
+            end_mono > 0 && self.capped_ns.is_some_and(|ts| ts >= cutoff),
         );
         dump.runq_measured = self.runq_measured;
         if self.irq_recorded {
@@ -736,6 +739,7 @@ impl Runtime {
             kernel_drops: self.kernel_drops,
             lifecycle_evicted: self.lifecycle.evicted(),
             lifecycle_kernel_drops: self.lifecycle_kernel_drops,
+            capped_ns: self.history.capped_ns().max(self.lifecycle.capped_ns()),
             host,
             generated_unix_ns,
             clock_offset_ns,
@@ -1224,7 +1228,9 @@ mod tests {
         assert!(dump.lifecycle.is_empty());
         assert_eq!(dump.filter_pids, [42]);
         assert_eq!(dump.overhead.lifecycle_evicted, 1);
-        assert!(dump.window.truncated);
+        // The record left because the window slid past it, not because a
+        // cap cut the window short.
+        assert!(!dump.window.truncated);
         rt.lifecycle_mut().push(life(130 * second));
         assert_eq!(rt.build_dump("manual", None).window.span_ns, 30 * second);
         rt.lifecycle_mut().push(life(131 * second));
@@ -1418,6 +1424,37 @@ mod tests {
         assert_eq!(dump.overhead.events_evicted, 3);
         assert_eq!(dump.overhead.events_recorded, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_that_only_slid_is_not_truncated() {
+        // A daemon older than max_seconds evicts by time on every push.
+        // That is the window, not a cut in it.
+        let mut history = HistoryRing::new(1_000, 30);
+        use blackbox_core::event::SchedSwitch;
+        for i in 0..100u64 {
+            history.push(SchedSwitch::new(i * 1_000_000_000, 0, 1, 2, 0, b"a", b"b"));
+        }
+        assert!(history.evicted() > 0);
+        let rt = Runtime::new(history, PressureMonitor::new(vec![]), Config::default());
+        let dump = rt.build_dump("manual", None);
+        assert!(!dump.window.truncated);
+        assert_eq!(dump.window.span_ns, 30_000_000_000);
+    }
+
+    #[test]
+    fn a_count_cap_older_than_the_window_is_not_truncation() {
+        let mut history = HistoryRing::new(2, 30);
+        use blackbox_core::event::SchedSwitch;
+        let second = 1_000_000_000;
+        // The count cap pushes out records at 0 and 1 s; much later the
+        // window holds 100..101 s and nothing it should have was lost.
+        for ts in [0, 1, 2, 100, 101] {
+            history.push(SchedSwitch::new(ts * second, 0, 1, 2, 0, b"a", b"b"));
+        }
+        assert_eq!(history.capped_ns(), Some(second));
+        let rt = Runtime::new(history, PressureMonitor::new(vec![]), Config::default());
+        assert!(!rt.build_dump("manual", None).window.truncated);
     }
 
     #[test]

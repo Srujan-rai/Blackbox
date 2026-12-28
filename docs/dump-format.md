@@ -27,8 +27,8 @@ The test `crates/cli/tests/frozen.rs` holds the full list of field paths
 | Field | Contents |
 |---|---|
 | `trigger` | `reason` (`manual`, `psi_cpu`, `psi_memory`, `psi_io`, `oom`, `runq_latency`, or `recovered` for a dump rebuilt from the journal by `blackbox recover`) and a human-readable `detail` |
-| `window` | monotonic and wall-clock endpoints, span, and `truncated` when a cap was hit |
-| `overhead` | `events_recorded`, `events_evicted` (the window's own backpressure), `events_dropped_kernel`, `lifecycle_recorded`, `lifecycle_evicted`, `lifecycle_dropped_kernel` |
+| `window` | monotonic and wall-clock endpoints and span of the retained records. `truncated` is `true` when `max_events` pushed out records newer than `max_seconds` before the window's end, so history the time limit would have kept is missing and the window is shorter than it. Records older than `max_seconds` leave as the window slides, which is not truncation. In a dump from `blackbox recover`, `true` means records left memory before the journal copied them |
+| `overhead` | `events_recorded`, `events_evicted` (records the daemon pushed out of its history since attachment, by either limit, plus any older than this dump's window), `events_dropped_kernel`, `lifecycle_recorded`, `lifecycle_evicted`, `lifecycle_dropped_kernel` |
 | `host` | hostname, kernel release, boot id, uptime at dump time |
 | `clock_offset_ns` | `CLOCK_REALTIME - CLOCK_MONOTONIC`; add it to an event timestamp for wall-clock time |
 | `events` | the `sched_switch` records, with raw monotonic ns timestamps. `runq_ns` (schema 3, omitted when 0) is how long `next_pid` waited on a run queue before this switch |

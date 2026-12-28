@@ -152,8 +152,11 @@ pub struct WindowInfo {
     /// Width of the retained window, which may be shorter than the configured
     /// maximum if the daemon started recently.
     pub span_ns: u64,
-    /// True when the retained history hit a cap, meaning events were lost and
-    /// any aggregate below is a lower bound rather than a complete picture.
+    /// True when `max_events` pushed out records from inside the
+    /// `max_seconds` window, so the window is shorter than the time cap
+    /// alone would have kept. Records older than `max_seconds` leave as the
+    /// window slides; that is not truncation. In a dump rebuilt by
+    /// `blackbox recover`, true when the journal missed records.
     pub truncated: bool,
 }
 
