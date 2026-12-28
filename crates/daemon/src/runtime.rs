@@ -26,6 +26,10 @@ const DUMP_DIR_MODE: u32 = 0o600;
 /// usually wants to read it straight back with `blackbox report`.
 const EXPLICIT_DUMP_MODE: u32 = 0o644;
 
+/// Explicit dumps that carry exec arguments (`[bpf].cmdlines`) stay
+/// owner-only: arguments can hold passwords and tokens.
+const EXPLICIT_PRIVATE_DUMP_MODE: u32 = 0o600;
+
 #[derive(Debug)]
 pub struct Runtime {
     history: HistoryRing,
@@ -444,7 +448,12 @@ pub fn persist(cfg: &DumpConfig, dump: &Dump, requested: Option<&Path>) -> anyho
             if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            write_atomic(target, dump, EXPLICIT_DUMP_MODE, true)?
+            let mode = if dump.lifecycle.iter().any(|e| !e.argv.is_empty()) {
+                EXPLICIT_PRIVATE_DUMP_MODE
+            } else {
+                EXPLICIT_DUMP_MODE
+            };
+            write_atomic(target, dump, mode, true)?
         }
         None => {
             let dir = if fs::create_dir_all(&cfg.dir).is_ok() {
@@ -672,7 +681,7 @@ mod tests {
             value: 0,
             comm: "bash".into(),
             name: "/usr/bin/git".into(),
-            argv: Vec::new(),
+            argv: blackbox_core::lifecycle::Argv::default(),
             argv_truncated: false,
         });
         let dump = rt.build_dump("manual", Some("requested"));
@@ -716,7 +725,7 @@ mod tests {
                 value: 120,
                 comm: "x".into(),
                 name: String::new(),
-                argv: Vec::new(),
+                argv: blackbox_core::lifecycle::Argv::default(),
                 argv_truncated: false,
             });
         }
@@ -740,7 +749,7 @@ mod tests {
             value: 0,
             comm: "worker".into(),
             name: String::new(),
-            argv: Vec::new(),
+            argv: blackbox_core::lifecycle::Argv::default(),
             argv_truncated: false,
         };
         let second = 1_000_000_000;
@@ -846,6 +855,33 @@ mod tests {
         assert!(target.exists());
         // Explicit dumps still count as triggers for the status readout.
         assert_eq!(rt.last_trigger_reason().as_deref(), Some("manual"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_dumps_with_exec_arguments_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("dump-argv");
+        let rt = runtime_in(&dir.join("unused"), None);
+        let mut dump = rt.build_dump("manual", None);
+        let mode = |name: &str, dump: &Dump| {
+            let path = persist(&rt.config().dump, dump, Some(&dir.join(name))).unwrap();
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode("plain.json", &dump), 0o644);
+        dump.lifecycle.push(LifecycleEvent {
+            ts_ns: 1,
+            kind: blackbox_core::LifecycleKind::Exec,
+            tgid: 0,
+            pid: 7,
+            peer_pid: 7,
+            value: 0,
+            comm: "mysql".into(),
+            name: "/usr/bin/mysql".into(),
+            argv: ["mysql", "-pSECRET"].into_iter().collect(),
+            argv_truncated: false,
+        });
+        assert_eq!(mode("args.json", &dump), 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 

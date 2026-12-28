@@ -674,7 +674,7 @@ mod tests {
             value: 0,
             comm: "worker".into(),
             name: "worker".into(),
-            argv: Vec::new(),
+            argv: crate::lifecycle::Argv::default(),
             argv_truncated: false,
         });
         assert!(d.validate().is_err());
@@ -706,7 +706,7 @@ mod tests {
             value: 0,
             comm: "parent".into(),
             name: "child".into(),
-            argv: Vec::new(),
+            argv: crate::lifecycle::Argv::default(),
             argv_truncated: false,
         });
         assert!(d.gaps().is_empty());
@@ -828,7 +828,7 @@ mod tests {
                 value: 0,
                 comm: "bash".into(),
                 name: "/usr/bin/psql".into(),
-                argv: Vec::new(),
+                argv: crate::lifecycle::Argv::default(),
                 argv_truncated: false,
             },
             LifecycleEvent {
@@ -840,7 +840,7 @@ mod tests {
                 value: 0,
                 comm: "psql".into(),
                 name: String::new(),
-                argv: Vec::new(),
+                argv: crate::lifecycle::Argv::default(),
                 argv_truncated: false,
             },
         ];

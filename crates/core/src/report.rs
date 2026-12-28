@@ -836,7 +836,7 @@ mod tests {
             value: 0,
             comm: EVIL.into(),
             name: EVIL.into(),
-            argv: Vec::new(),
+            argv: crate::lifecycle::Argv::default(),
             argv_truncated: false,
         })
         .collect();
@@ -1130,7 +1130,7 @@ mod tests {
                 value: 0,
                 comm: "bash".into(),
                 name: "/usr/bin/psql".into(),
-                argv: Vec::new(),
+                argv: crate::lifecycle::Argv::default(),
                 argv_truncated: false,
             },
             LifecycleEvent {
@@ -1142,7 +1142,7 @@ mod tests {
                 value: 0,
                 comm: "psql".into(),
                 name: String::new(),
-                argv: Vec::new(),
+                argv: crate::lifecycle::Argv::default(),
                 argv_truncated: false,
             },
         ];

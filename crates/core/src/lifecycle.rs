@@ -111,23 +111,60 @@ pub fn decode_lifecycle(bytes: &[u8]) -> Option<LifecycleEvent> {
     let truncated = u32::from_ne_bytes(field(bytes, 68)?) != 0;
     let args = bytes.get(72..72 + len.min(ARGS_LEN))?;
     let mut event = LifecycleEvent::from_record(&record)?;
-    event.argv = split_args(args);
+    event.argv = Argv::from_raw(args);
     event.argv_truncated = truncated;
     Some(event)
 }
 
-/// NUL-separated arguments as strings. The kernel ends each with a NUL;
-/// trailing NULs are padding, not empty arguments.
-fn split_args(bytes: &[u8]) -> Vec<String> {
-    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    let bytes = &bytes[..end];
-    if bytes.is_empty() {
-        return Vec::new();
+/// An exec's arguments, stored as one NUL-separated string.
+///
+/// The lifecycle window holds up to `max_events` entries, so one allocation
+/// per exec matters: a `Vec<String>` of 124 one-byte arguments would cost
+/// kilobytes where these bytes cost 248. Dumps still carry a JSON array.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Argv(Box<str>);
+
+impl Argv {
+    /// From the kernel's NUL-separated bytes. Trailing NULs are padding,
+    /// not empty arguments.
+    pub fn from_raw(bytes: &[u8]) -> Self {
+        let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        Self(String::from_utf8_lossy(&bytes[..end]).into())
     }
-    bytes
-        .split(|&b| b == 0)
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect()
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.split('\0').filter(|_| !self.0.is_empty())
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for Argv {
+    /// NUL cannot occur inside a real argument; one in a hand-written dump
+    /// is replaced so it cannot split an argument in two.
+    fn from_iter<I: IntoIterator<Item = S>>(args: I) -> Self {
+        let joined: Vec<String> = args
+            .into_iter()
+            .map(|a| a.as_ref().replace('\0', "\u{fffd}"))
+            .collect();
+        Self(joined.join("\0").into())
+    }
+}
+
+impl Serialize for Argv {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for Argv {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Vec::<String>::deserialize(deserializer)?
+            .into_iter()
+            .collect())
+    }
 }
 
 /// Which lifecycle event this is.
@@ -178,8 +215,8 @@ pub struct LifecycleEvent {
     pub name: String,
     /// `exec` with `[bpf].cmdlines`: the new program's arguments, `argv[0]`
     /// first, cut at [`ARGS_LEN`] bytes. Empty otherwise.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Argv::is_empty")]
+    pub argv: Argv,
     /// True when `argv` was cut short; its last entry may be partial.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub argv_truncated: bool,
@@ -196,7 +233,7 @@ impl LifecycleEvent {
             value: record.value,
             comm: record.comm_str().to_owned(),
             name: record.name_str().to_owned(),
-            argv: Vec::new(),
+            argv: Argv::default(),
             argv_truncated: false,
         })
     }
@@ -343,7 +380,7 @@ mod tests {
             value: 0,
             comm: "bash".into(),
             name: path.into(),
-            argv: Vec::new(),
+            argv: Argv::default(),
             argv_truncated: false,
         }
     }
@@ -449,19 +486,39 @@ mod tests {
         bytes[68..72].copy_from_slice(&1u32.to_ne_bytes());
         bytes[72..72 + args.len()].copy_from_slice(args);
         let event = decode_lifecycle(&bytes).unwrap();
-        assert_eq!(event.argv, ["curl", "-H", "x: \x1b[2J"]);
+        assert_eq!(
+            event.argv.iter().collect::<Vec<_>>(),
+            ["curl", "-H", "x: \x1b[2J"]
+        );
+        // One allocation, not one per argument.
+        assert_eq!(std::mem::size_of::<Argv>(), 16);
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(
+            json.contains(r#""argv":["curl","-H","x: \u001b[2J"]"#),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<LifecycleEvent>(&json).unwrap(),
+            event
+        );
+        let forged: Argv = ["a\0b", "c"].into_iter().collect();
+        assert_eq!(forged.iter().count(), 2);
         assert!(event.argv_truncated);
         let line = event.describe();
         assert!(line.ends_with(": curl -H x: \\u{1b}[2J ..."), "{line}");
         // A length past the buffer is clamped, not trusted.
         bytes[64..68].copy_from_slice(&9999u32.to_ne_bytes());
-        assert_eq!(decode_lifecycle(&bytes).unwrap().argv.len(), 3);
+        assert_eq!(decode_lifecycle(&bytes).unwrap().argv.iter().count(), 3);
         // Only exec carries arguments.
         bytes[16..20].copy_from_slice(&KIND_FORK.to_ne_bytes());
         assert!(decode_lifecycle(&bytes).is_none());
         assert!(decode_lifecycle(&bytes[..100]).is_none());
         assert!(decode_lifecycle(&wire_bytes(&LifecycleRecord::default())).is_some());
-        assert!(split_args(b"").is_empty() && split_args(b"\0").is_empty());
+        assert!(Argv::from_raw(b"").is_empty() && Argv::from_raw(b"\0\0").is_empty());
+        assert_eq!(
+            Argv::from_raw(b"x\0\0y\0").iter().collect::<Vec<_>>(),
+            ["x", "", "y"]
+        );
     }
 
     #[test]
@@ -475,7 +532,7 @@ mod tests {
             value: 0,
             comm: "systemd".into(),
             name: "bash".into(),
-            argv: Vec::new(),
+            argv: Argv::default(),
             argv_truncated: false,
         };
         assert!(fork.describe().contains("systemd"));
@@ -491,7 +548,7 @@ mod tests {
             value: 120,
             comm: "worker".into(),
             name: String::new(),
-            argv: Vec::new(),
+            argv: Argv::default(),
             argv_truncated: false,
         };
         assert!(exit.describe().contains("120"));

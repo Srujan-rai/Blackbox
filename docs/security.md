@@ -62,7 +62,10 @@ to a terminal.
 
 ## Dumps at rest
 
-Dumps in the dump directory are mode `0600`. Writes use a fresh `O_EXCL`
+Dumps in the dump directory are mode `0600`. A dump written to an explicit
+`blackbox dump -o PATH` (allowed only for root or the daemon owner) is
+`0644`, so it can be read straight back, unless it carries exec arguments
+from `[bpf].cmdlines`; then it is `0600` too. Writes use a fresh `O_EXCL`
 temporary file followed by a rename or hard link, so a symlink planted in a
 shared directory such as `/tmp` is replaced, never followed.
 

@@ -274,7 +274,7 @@ impl Serialize for TraceEvents<'_> {
                         json!({
                             "old_pid": ev.peer_pid,
                             "path": ev.name,
-                            "argv": ev.argv,
+                            "argv": &ev.argv,
                             "argv_truncated": ev.argv_truncated,
                         })
                     },
@@ -597,7 +597,7 @@ mod tests {
             value: 120,
             comm: "worker".into(),
             name: String::new(),
-            argv: Vec::new(),
+            argv: crate::lifecycle::Argv::default(),
             argv_truncated: false,
         }];
         let v = parse(&to_chrome_json(&d).unwrap());
