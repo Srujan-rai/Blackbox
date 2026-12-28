@@ -1,4 +1,5 @@
 pub mod bpf;
+mod cgroupfs;
 pub mod collect;
 pub mod runtime;
 mod task_layout;

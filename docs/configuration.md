@@ -12,7 +12,7 @@ An annotated copy lives in [`examples/config.toml`](../examples/config.toml).
 
 ```toml
 [history]
-max_events  = 250000      # hard cap on retained events (~18 MB at 72 B per switch)
+max_events  = 250000      # hard cap on retained events (~22 MB at 88 B per switch)
 max_seconds = 30          # cap on the window's width
 
 [pressure]
@@ -37,6 +37,7 @@ timestamped_names = true
 # object_path = "/usr/local/lib/blackbox/blackbox-bpf.o"
 # filter_pids = [1234, 5678]   # individual thread IDs
 # filter_tgids = [1234]        # alternatively, whole processes
+# cgroups      = false         # record each task's cgroup v2 at every switch
 
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
@@ -80,7 +81,7 @@ the report first.
 
 The retained trace is `min(max_events / event_rate, max_seconds)` wide. At
 500k switches/s the default cap holds only ~0.5 s, which is exactly when you
-need the trace most. Raise `max_events` (memory grows at 72 B per switch) or
+need the trace most. Raise `max_events` (memory grows at 88 B per switch) or
 cut ingest with `filter_pids`; `max_seconds` only widens already-quiet
 windows.
 
@@ -128,6 +129,34 @@ Process filtering needs kernel BTF and a matching BPF object. If either
 is unavailable the daemon reports the failure in `blackbox status` and
 leaves collection disabled. [Schema 4](dump-format.md#process-scoped-traces)
 preserves the process IDs for offline reports.
+
+## cgroup attribution
+
+Set `[bpf].cgroups = true` to record which cgroup v2 each task was in at
+every switch. `blackbox report` then adds a `cpu by cgroup` table: CPU time,
+share of busy time, and run-queue wait p99 and max for each service, slice
+or container. Perfetto shows the path in each slice's `cgroup` argument.
+
+```toml
+[bpf]
+cgroups = true
+```
+
+It works machine-wide or together with `filter_tgids`, but not with
+`filter_pids`, and the daemon refuses that combination at startup. It reads
+four kernel pointers per switch for each task, so it is off by default.
+Measure it with `sudo CGROUPS=1 scripts/bench.sh` before enabling it on a
+busy host.
+
+The kernel reports a cgroup by ID. The daemon turns IDs into paths when a
+dump is written by walking the cgroup2 mount, so a cgroup removed before
+the dump keeps only its ID and the report says it was removed. A host
+without a cgroup2 mount (cgroup v1 only) records every task in the root
+cgroup; the daemon logs this at startup.
+
+Like process filtering, it needs kernel BTF and a matching BPF object. If
+either is unavailable the daemon reports the failure in `blackbox status`
+and leaves collection disabled.
 
 ## PID filter
 

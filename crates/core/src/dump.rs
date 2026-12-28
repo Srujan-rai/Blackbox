@@ -23,6 +23,11 @@ use serde::{Deserialize, Serialize};
 /// Older dumps still load; they simply have no run-queue measurements.
 pub const SCHEMA_VERSION: u32 = 3;
 
+/// cgroup attribution adds optional fields (`cgroups_recorded`, `cgroups` and
+/// per-event `prev_cgroup`/`next_cgroup`) without a version bump: it changes
+/// no existing field's meaning, and a reader that ignores them still gets
+/// correct totals, just without the per-cgroup view.
+///
 /// Only process-scoped dumps require this version. Older readers would
 /// mistakenly count the unselected side of a switch as a complete stream.
 pub const PROCESS_SCHEMA_VERSION: u32 = 4;
@@ -55,10 +60,32 @@ pub struct DumpEvent {
     pub prev_tgid: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub next_tgid: u32,
+    /// cgroup v2 IDs of each side at switch time; see [`Dump::cgroups`].
+    /// Omitted when 0 (not recorded).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub prev_cgroup: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_cgroup: u64,
 }
 
 pub(crate) fn is_zero(v: &u32) -> bool {
     *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// A cgroup v2 ID and where it sat in the hierarchy when the dump was
+/// written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupName {
+    /// The kernfs ID the kernel reports (the directory's inode number under
+    /// the cgroup2 mount). IDs are never reused while the system is up.
+    pub id: u64,
+    /// Path from the cgroup2 root, such as `/system.slice/nginx.service`.
+    /// `None` when the cgroup was removed before the dump could resolve it.
+    pub path: Option<String>,
 }
 
 impl From<&SchedSwitch> for DumpEvent {
@@ -74,6 +101,8 @@ impl From<&SchedSwitch> for DumpEvent {
             runq_ns: ev.runq_ns,
             prev_tgid: ev.prev_tgid,
             next_tgid: ev.next_tgid,
+            prev_cgroup: ev.prev_cgroup,
+            next_cgroup: ev.next_cgroup,
         }
     }
 }
@@ -170,6 +199,13 @@ pub struct Dump {
     /// Process-scoped recordings carry the TGID of each side at switch time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filter_tgids: Vec<u32>,
+    /// True when each switch carries the cgroup of both tasks
+    /// (`[bpf].cgroups`). Absent in older dumps and when it was off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cgroups_recorded: bool,
+    /// Every cgroup ID the events mention, with its path. Sorted by ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cgroups: Vec<CgroupName>,
 }
 
 /// Host facts worth having next to every dump, since a trace without them is
@@ -210,6 +246,7 @@ impl Dump {
             )
             .with_runq(e.runq_ns)
             .with_tgids(e.prev_tgid, e.next_tgid)
+            .with_cgroups(e.prev_cgroup, e.next_cgroup)
         });
         crate::oncpu::reconstruct_switches(
             events,
@@ -319,6 +356,20 @@ impl Dump {
         {
             return Err("process scope requires schema 4".into());
         }
+        if self.cgroups_recorded {
+            if self.cgroups.iter().any(|c| c.id == 0)
+                || self.cgroups.windows(2).any(|w| w[1].id <= w[0].id)
+            {
+                return Err("cgroup names must have distinct nonzero IDs, sorted".into());
+            }
+        } else if !self.cgroups.is_empty()
+            || self
+                .events
+                .iter()
+                .any(|e| e.prev_cgroup != 0 || e.next_cgroup != 0)
+        {
+            return Err("cgroup IDs present but cgroups_recorded is not set".into());
+        }
         if self.filter_pids.len() > crate::config::MAX_FILTER_PIDS || self.filter_pids.contains(&0)
         {
             return Err(format!(
@@ -374,7 +425,28 @@ impl Dump {
             runq_measured: false,
             filter_pids: Vec::new(),
             filter_tgids: Vec::new(),
+            cgroups_recorded: false,
+            cgroups: Vec::new(),
         }
+    }
+
+    /// The path of cgroup `id`, if the dump resolved it.
+    pub fn cgroup_path(&self, id: u64) -> Option<&str> {
+        let i = self.cgroups.binary_search_by_key(&id, |c| c.id).ok()?;
+        self.cgroups[i].path.as_deref()
+    }
+
+    /// Every distinct nonzero cgroup ID in the events, sorted.
+    pub fn cgroup_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .events
+            .iter()
+            .flat_map(|e| [e.prev_cgroup, e.next_cgroup])
+            .filter(|&id| id != 0)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 }
 
@@ -394,6 +466,8 @@ mod tests {
             runq_ns: 0,
             prev_tgid: 0,
             next_tgid: 0,
+            prev_cgroup: 0,
+            next_cgroup: 0,
         }
     }
 
@@ -727,6 +801,40 @@ mod tests {
 
         d.lifecycle.swap(0, 1);
         assert!(d.validate().unwrap_err().contains("lifecycle"));
+    }
+
+    #[test]
+    fn cgroup_ids_require_the_recorded_flag_and_sorted_names() {
+        let mut d = dump();
+        d.events[1].next_cgroup = 42;
+        assert!(d.validate().unwrap_err().contains("cgroups_recorded"));
+        d.cgroups_recorded = true;
+        d.validate().unwrap();
+        assert_eq!(d.cgroup_ids(), vec![42]);
+        let name = |id| CgroupName {
+            id,
+            path: Some(format!("/c{id}")),
+        };
+        d.cgroups = vec![name(42), name(7)];
+        assert!(d.validate().is_err());
+        d.cgroups = vec![name(7), name(42)];
+        d.validate().unwrap();
+        assert_eq!(d.cgroup_path(42), Some("/c42"));
+        assert_eq!(d.cgroup_path(8), None);
+        d.cgroups_recorded = false;
+        d.events[1].next_cgroup = 0;
+        assert!(d.validate().is_err(), "names without the flag");
+    }
+
+    #[test]
+    fn cgroup_fields_stay_out_of_dumps_that_do_not_record_them() {
+        let json = serde_json::to_string(&dump()).unwrap();
+        assert!(!json.contains("cgroup"), "{json}");
+        let mut d = dump();
+        d.cgroups_recorded = true;
+        d.events[0].prev_cgroup = 9;
+        let back: Dump = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back, d);
     }
 
     #[test]

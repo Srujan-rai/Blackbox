@@ -74,7 +74,10 @@ pub fn dump_now(
         rt.expire_history();
         (rt.capture(reason, detail), rt.config().dump.clone())
     };
-    let dump = capture.into_dump();
+    let mut dump = capture.into_dump();
+    if dump.cgroups_recorded {
+        dump.cgroups = crate::cgroupfs::names(&dump.cgroup_ids());
+    }
     let path = persist(&dump_cfg, &dump, requested)?;
     lock_runtime(runtime).note_trigger(&dump);
     Ok(path)
@@ -97,7 +100,7 @@ const IDLE_POLL_MS: u16 = 250;
 /// the whole history window every half second.
 ///
 /// 10 ms caps it at about 100 wakeups/s. The 8 MiB `EVENTS` buffer holds
-/// about 116k basic or 104k process records including 8-byte headers.
+/// about 116k basic or 87k process records including 8-byte headers.
 /// It takes over 10M switches/s to fill it in that time.
 const COALESCE: Duration = Duration::from_millis(10);
 
@@ -117,14 +120,18 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     // config once so the load sees a stable picture.
     let cfg = lock_runtime(&runtime).config().bpf.clone();
     let filter_pids = &cfg.filter_pids;
-    let process = !cfg.filter_tgids.is_empty();
+    // Process scope and cgroup recording share the raw-tracepoint records.
+    // Thread groups are kept only when a process filter asked for them: a
+    // machine-wide trace with them would claim a scope it was not given.
+    let scoped = !cfg.filter_tgids.is_empty();
+    let process = scoped || cfg.cgroups;
     let Loaded {
         ebpf: _ebpf,
         events: mut ringbuf,
         mut lifecycle,
         drops,
         runq,
-    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids) {
+    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids, cfg.cgroups) {
         Ok(loaded) => loaded,
         Err(err) => {
             let reason = describe_failure(&err, &object);
@@ -159,10 +166,24 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         );
     }
     let mut last_drop_read = Instant::now();
-    if process {
+    if cfg.cgroups {
+        eprintln!("blackboxd: recording each task's cgroup at every switch");
+        if !crate::cgroupfs::v2_mounted() {
+            eprintln!(
+                "blackboxd: no cgroup2 mount found; every task will be reported in the \
+                 root cgroup and paths cannot be resolved"
+            );
+        }
+    }
+    if scoped {
         eprintln!(
             "blackboxd: collecting all threads of processes {:?} via {}",
             cfg.filter_tgids,
+            object.display()
+        );
+    } else if process {
+        eprintln!(
+            "blackboxd: collecting sched_switch events via {} (process hooks)",
             object.display()
         );
     } else if filter_pids.is_empty() {
@@ -245,7 +266,14 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             let Some(item) = ringbuf.next() else { break };
             switches_read += 1;
             let switch = if process {
-                SchedSwitch::from_process_bytes(&item)
+                SchedSwitch::from_process_bytes(&item).map(|e| {
+                    let e = if scoped { e } else { e.with_tgids(0, 0) };
+                    if cfg.cgroups {
+                        e
+                    } else {
+                        e.with_cgroups(0, 0)
+                    }
+                })
             } else {
                 SchedSwitch::from_bytes(&item)
             };
@@ -277,8 +305,9 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             lifecycle_read += 1;
             match LifecycleRecord::from_bytes(&item).and_then(|r| LifecycleEvent::from_record(&r)) {
                 Some(mut event) => {
-                    // Older objects used these bytes as padding.
-                    if !process {
+                    // Older objects used these bytes as padding, and only a
+                    // process filter gives the group meaning.
+                    if !scoped {
                         event.tgid = 0;
                     }
                     lifecycle_batch.push(event);

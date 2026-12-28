@@ -58,6 +58,7 @@ pub struct Capture {
     trigger: TriggerInfo,
     filter_pids: Vec<u32>,
     filter_tgids: Vec<u32>,
+    cgroups: bool,
     max_duration_ns: u64,
     events: Vec<SchedSwitch>,
     lifecycle: Vec<LifecycleEvent>,
@@ -127,6 +128,7 @@ impl Capture {
             overhead.events_evicted > 0 || overhead.lifecycle_evicted > 0,
         );
         dump.runq_measured = self.runq_measured;
+        dump.cgroups_recorded = self.cgroups;
         dump.filter_pids = self.filter_pids;
         if !self.filter_tgids.is_empty() {
             dump.schema_version = blackbox_core::dump::PROCESS_SCHEMA_VERSION;
@@ -323,6 +325,9 @@ impl Runtime {
         Capture {
             filter_pids: self.config.bpf.filter_pids.clone(),
             filter_tgids: self.config.bpf.filter_tgids.clone(),
+            // From the config, not the collector's state: events recorded
+            // before a collector failure still carry their cgroups.
+            cgroups: self.config.bpf.cgroups,
             max_duration_ns: self.history.max_duration_ns(),
             trigger: TriggerInfo {
                 reason: trigger_reason.to_string(),

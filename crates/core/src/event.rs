@@ -82,10 +82,18 @@ pub struct SchedSwitch {
     /// original 64-byte wire record ends before these two fields.
     pub prev_tgid: u32,
     pub next_tgid: u32,
+    /// cgroup v2 IDs (the kernfs inode of each task's default-hierarchy
+    /// cgroup) at switch time, available only when `[bpf].cgroups` is on.
+    /// 0 when not recorded.
+    pub prev_cgroup: u64,
+    pub next_cgroup: u64,
 }
 
 const BASIC_SIZE: usize = offset_of!(SchedSwitch, prev_tgid);
-const _: () = assert!(BASIC_SIZE == 64 && std::mem::size_of::<SchedSwitch>() == 72);
+/// The process record without cgroup IDs, as written by objects before them.
+const PROCESS_SIZE: usize = offset_of!(SchedSwitch, prev_cgroup);
+const _: () =
+    assert!(BASIC_SIZE == 64 && PROCESS_SIZE == 72 && std::mem::size_of::<SchedSwitch>() == 88);
 
 impl SchedSwitch {
     /// Build an event from raw parts. Used by tests and by the replay path.
@@ -109,7 +117,15 @@ impl SchedSwitch {
             runq_ns: RUNQ_UNKNOWN,
             prev_tgid: 0,
             next_tgid: 0,
+            prev_cgroup: 0,
+            next_cgroup: 0,
         }
+    }
+
+    pub fn with_cgroups(mut self, prev: u64, next: u64) -> Self {
+        self.prev_cgroup = prev;
+        self.next_cgroup = next;
+        self
     }
 
     pub fn with_tgids(mut self, prev: u32, next: u32) -> Self {
@@ -118,14 +134,22 @@ impl SchedSwitch {
         self
     }
 
-    /// Decode only the extended wire layout when the process hooks are active.
+    /// Decode only the extended wire layouts written by the process hooks:
+    /// 72 bytes with thread groups, or 88 bytes with cgroup IDs as well.
     pub fn from_process_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != std::mem::size_of::<Self>() {
+        if bytes.len() != PROCESS_SIZE && bytes.len() != std::mem::size_of::<Self>() {
             return None;
         }
-        Some(Self::from_bytes(&bytes[..BASIC_SIZE])?.with_tgids(
+        let event = Self::from_bytes(&bytes[..BASIC_SIZE])?.with_tgids(
             u32::from_ne_bytes(field(bytes, offset_of!(Self, prev_tgid))?),
             u32::from_ne_bytes(field(bytes, offset_of!(Self, next_tgid))?),
+        );
+        if bytes.len() == PROCESS_SIZE {
+            return Some(event);
+        }
+        Some(event.with_cgroups(
+            u64::from_ne_bytes(field(bytes, offset_of!(Self, prev_cgroup))?),
+            u64::from_ne_bytes(field(bytes, offset_of!(Self, next_cgroup))?),
         ))
     }
 
@@ -174,6 +198,8 @@ impl SchedSwitch {
             runq_ns: u32::from_ne_bytes(field(bytes, offset_of!(Self, runq_ns))?),
             prev_tgid: 0,
             next_tgid: 0,
+            prev_cgroup: 0,
+            next_cgroup: 0,
         })
     }
 
@@ -252,7 +278,8 @@ mod tests {
         // Changing this changes the on-disk schema and the ring buffer layout,
         // so it is an error to change it without bumping SCHEMA_VERSION.
         assert_eq!(BASIC_SIZE, 64);
-        assert_eq!(std::mem::size_of::<SchedSwitch>(), 72);
+        assert_eq!(PROCESS_SIZE, 72);
+        assert_eq!(std::mem::size_of::<SchedSwitch>(), 88);
     }
 
     #[test]
@@ -341,6 +368,24 @@ mod tests {
             Some(event.with_tgids(51, 65))
         );
         assert!(SchedSwitch::from_bytes(&bytes).is_none());
+    }
+
+    #[test]
+    fn cgroup_records_carry_both_ids_after_the_thread_groups() {
+        let event = SchedSwitch::new(1, 2, 3, 4, 1, b"worker", b"next").with_tgids(51, 65);
+        let mut bytes = wire_bytes(&event).to_vec();
+        bytes.extend(51u32.to_ne_bytes());
+        bytes.extend(65u32.to_ne_bytes());
+        bytes.extend(0x1234u64.to_ne_bytes());
+        // Half a cgroup pair is no record at all.
+        assert!(SchedSwitch::from_process_bytes(&bytes).is_none());
+        bytes.extend(0x5678u64.to_ne_bytes());
+        assert_eq!(
+            SchedSwitch::from_process_bytes(&bytes),
+            Some(event.with_cgroups(0x1234, 0x5678))
+        );
+        assert_eq!(offset_of!(SchedSwitch, prev_cgroup), 72);
+        assert_eq!(offset_of!(SchedSwitch, next_cgroup), 80);
     }
 
     #[test]

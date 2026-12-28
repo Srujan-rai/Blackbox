@@ -10,14 +10,41 @@ use aya_ebpf::programs::RawTracePointContext;
 #[map]
 static TASK_LAYOUT: Array<[u32; 5]> = Array::with_max_entries(1, 0);
 
+/// Set by the daemon only when `[bpf].cgroups` is on: `[1, task.cgroups,
+/// css_set.dfl_cgrp, cgroup.kn, kernfs_node.id]` from this kernel's BTF.
+/// All zero (the default) records no cgroups and costs no reads.
+#[map]
+static CGROUP_LAYOUT: Array<[u32; 5]> = Array::with_max_entries(1, 0);
+
 #[repr(C)]
 struct ProcessSwitch {
     event: SchedSwitch,
     prev_tgid: u32,
     next_tgid: u32,
+    prev_cgroup: u64,
+    next_cgroup: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<ProcessSwitch>() == 72);
+// Mirrors blackbox_core::event::SchedSwitch, cgroup IDs included.
+const _: () = assert!(core::mem::size_of::<ProcessSwitch>() == 88);
+
+/// The cgroup v2 ID of `task`: the same value `bpf_get_current_cgroup_id`
+/// returns for the current task, and the inode of its cgroup directory.
+/// 0 when cgroups are not recorded or a read fails; a missing label must not
+/// cost the switch itself.
+#[inline(always)]
+fn cgroup_id(task: u64, layout: &[u32; 5]) -> u64 {
+    if layout[0] == 0 {
+        return 0;
+    }
+    let id = || -> Option<u64> {
+        let css_set = read::<u64>(task, layout[1])?;
+        let cgroup = read::<u64>(css_set, layout[2])?;
+        let node = read::<u64>(cgroup, layout[3])?;
+        read::<u64>(node, layout[4])
+    };
+    id().unwrap_or(0)
+}
 
 // The daemon fills offsets from this kernel's BTF before attaching. Raw
 // tracepoint arguments occupy u64 slots, including the preempt flag.
@@ -109,10 +136,13 @@ fn switch(ctx: &RawTracePointContext, state: Option<u32>) -> Option<()> {
             0
         },
     };
+    let cgroups = CGROUP_LAYOUT.get(0).copied().unwrap_or([0; 5]);
     let record = ProcessSwitch {
         event,
         prev_tgid,
         next_tgid,
+        prev_cgroup: cgroup_id(prev, &cgroups),
+        next_cgroup: cgroup_id(next, &cgroups),
     };
     if EVENTS.output(&record, 0).is_err() {
         count_drop(DROP_SLOT_SCHED);

@@ -1,4 +1,5 @@
-//! Resolve fields from this kernel only when process filtering is requested.
+//! Resolve fields from this kernel only when process filtering or cgroup
+//! recording is requested.
 //! A raw scheduler tracepoint gives us both task_struct pointers. Reading
 //! current alone would assign the outgoing process to the incoming thread.
 
@@ -19,30 +20,35 @@ pub struct TaskLayout {
     // Order matches TASK_LAYOUT in the BPF crate.
     pub offsets: [u32; 5],
     pub switch_program: &'static str,
+    /// CGROUP_LAYOUT in the BPF crate, when cgroups were requested.
+    pub cgroups: Option<[u32; 5]>,
+}
+
+/// Byte offset of `ty.field` in this kernel, checking the field's width.
+fn field_offset(btf: &TypeInformation, ty: &str, field: &str, size: usize) -> Result<u32> {
+    let id = btf
+        .id_of(ty)
+        .with_context(|| format!("missing {ty} in BTF"))?;
+    let (field_ty, off) = btf
+        .offset_of(id, field)
+        .map_err(|err| anyhow!("{ty}.{field}: {err:?}"))?;
+    let Offset::ByteOffset(bytes) = off else {
+        bail!("{ty}.{field} is a bitfield")
+    };
+    ensure!(
+        btf.size_of(field_ty).ok() == Some(size),
+        "unexpected width for {ty}.{field}"
+    );
+    Ok(bytes)
 }
 
 impl TaskLayout {
-    pub fn load() -> Result<Self> {
+    pub fn load(cgroups: bool) -> Result<Self> {
         let bytes = std::fs::read("/sys/kernel/btf/vmlinux")
-            .context("reading kernel BTF for filter_tgids")?;
+            .context("reading kernel BTF for process or cgroup recording")?;
         let btf = TypeInformation::new(&Bytes(bytes))
             .map_err(|err| anyhow!("parsing kernel BTF: {err:?}"))?;
-        let task = btf
-            .id_of("task_struct")
-            .context("missing task_struct in BTF")?;
-        let offset = |field: &str, size: usize| -> Result<u32> {
-            let (ty, off) = btf
-                .offset_of(task, field)
-                .map_err(|err| anyhow!("task_struct.{field}: {err:?}"))?;
-            let Offset::ByteOffset(bytes) = off else {
-                bail!("task_struct.{field} is a bitfield")
-            };
-            ensure!(
-                btf.size_of(ty).ok() == Some(size),
-                "unexpected width for task_struct.{field}"
-            );
-            Ok(bytes)
-        };
+        let offset = |field: &str, size: usize| field_offset(&btf, "task_struct", field, size);
         // BTF includes the callback's extra data pointer before the raw args.
         // A 5.15 kernel can lack the final prev_state argument. Reading it
         // there would fail verification, even behind a runtime condition.
@@ -65,7 +71,21 @@ impl TaskLayout {
             5 => "group_switch",
             n => bail!("unsupported sched_switch BTF prototype with {n} parameters"),
         };
+        // The default-hierarchy cgroup's kernfs ID, the value
+        // bpf_get_current_cgroup_id reports: task->cgroups->dfl_cgrp->kn->id.
+        let cgroups = if cgroups {
+            Some([
+                1,
+                offset("cgroups", 8)?,
+                field_offset(&btf, "css_set", "dfl_cgrp", 8)?,
+                field_offset(&btf, "cgroup", "kn", 8)?,
+                field_offset(&btf, "kernfs_node", "id", 8)?,
+            ])
+        } else {
+            None
+        };
         Ok(Self {
+            cgroups,
             offsets: [
                 offset("pid", 4)?,
                 offset("tgid", 4)?,

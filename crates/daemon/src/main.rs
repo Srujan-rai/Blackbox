@@ -220,6 +220,7 @@ fn handle_client(
                 filter_pids: rt.config().bpf.filter_pids.clone(),
                 filter_tgids: rt.config().bpf.filter_tgids.clone().into_boxed_slice(),
                 runq_measured: rt.runq_measured(),
+                cgroups: rt.config().bpf.cgroups,
             })
         }
         Request::Dump { output } => {

@@ -46,6 +46,9 @@ pub fn render_report_with(dump: &Dump, opts: ReportOptions) -> String {
         process_totals(&mut out, &slices);
     }
     top_consumers(&mut out, &slices, opts, filtered);
+    if dump.cgroups_recorded {
+        cgroup_table(&mut out, dump, &slices, opts);
+    }
     runq_latency(&mut out, dump, opts);
     gap_tables(&mut out, dump, opts);
     lifecycle_section(&mut out, dump, opts);
@@ -264,6 +267,67 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, f
         out.push_str(&format!("  ... and {} more\n", rows.len() - opts.top));
     }
     out.push('\n');
+}
+
+/// CPU time and run-queue waits per cgroup: which service or container the
+/// busy and the starved tasks belong to. A task's cgroup is taken at each
+/// switch-in, so a task moved mid-window is counted where it ran.
+fn cgroup_table(out: &mut String, dump: &Dump, slices: &[OnCpuSlice], opts: ReportOptions) {
+    rule(out, "cpu by cgroup");
+    #[derive(Default)]
+    struct Row {
+        cpu_ns: u64,
+        waits: Vec<u64>,
+    }
+    let mut rows: HashMap<u64, Row> = HashMap::new();
+    for s in slices.iter().filter(|s| !s.is_idle()) {
+        rows.entry(s.cgroup).or_default().cpu_ns += s.duration_ns();
+    }
+    if dump.runq_measured {
+        for e in &dump.events {
+            // Same rule as the run-queue section: measured, and a tracked task.
+            if e.runq_ns != crate::event::RUNQ_UNKNOWN && dump.tracks(e.next_pid, e.next_tgid) {
+                let waits = &mut rows.entry(e.next_cgroup).or_default().waits;
+                waits.push(u64::from(e.runq_ns));
+            }
+        }
+    }
+    let busy: u64 = rows.values().map(|r| r.cpu_ns).sum();
+    if busy == 0 && rows.values().all(|r| r.waits.is_empty()) {
+        out.push_str("  no on-cpu activity recorded\n\n");
+        return;
+    }
+    let mut rows: Vec<(u64, Row)> = rows.into_iter().collect();
+    rows.sort_by_key(|(id, r)| (Reverse(r.cpu_ns), *id));
+    out.push_str(&format!(
+        "  {:>7}  {:>10}  {:>10}  {:>10}  cgroup\n",
+        "busy", "cpu", "wait p99", "wait max"
+    ));
+    for (id, row) in rows.iter_mut().take(opts.top) {
+        row.waits.sort_unstable();
+        let (p99, max) = match row.waits.last() {
+            Some(&max) => (fmt_wait(percentile(&row.waits, 99.0)), fmt_wait(max)),
+            None => ("-".to_string(), "-".to_string()),
+        };
+        let share = if busy == 0 {
+            0.0
+        } else {
+            row.cpu_ns as f64 * 100.0 / busy as f64
+        };
+        let name = match (*id, dump.cgroup_path(*id)) {
+            (0, _) => "(unknown)".to_string(),
+            (_, Some(path)) => printable(path).into_owned(),
+            (id, None) => format!("cgroup {id} (removed before the dump)"),
+        };
+        out.push_str(&format!(
+            "  {share:6.2}%  {:>10}  {p99:>10}  {max:>10}  {name}\n",
+            fmt_dur(row.cpu_ns)
+        ));
+    }
+    if rows.len() > opts.top {
+        out.push_str(&format!("  ... and {} more\n", rows.len() - opts.top));
+    }
+    out.push_str("  busy is the share of non-idle cpu time\n\n");
 }
 
 /// Run-queue latency as measured in BPF: for every switch-in, how long the
@@ -637,6 +701,8 @@ mod tests {
             runq_ns: 0,
             prev_tgid: 0,
             next_tgid: 0,
+            prev_cgroup: 0,
+            next_cgroup: 0,
         }
     }
 
@@ -671,6 +737,62 @@ mod tests {
             ],
             14 * NS,
         )
+    }
+
+    #[test]
+    fn cgroup_table_attributes_cpu_and_waits_to_each_cgroup() {
+        use crate::dump::CgroupName;
+        let cgroup = |pid: u32| match pid {
+            1 => 100,
+            2 => 200,
+            3 => 300,
+            _ => 0,
+        };
+        let mut d = sample();
+        for e in &mut d.events {
+            e.prev_cgroup = cgroup(e.prev_pid);
+            e.next_cgroup = cgroup(e.next_pid);
+        }
+        d.events[2].runq_ns = 7_000_000; // task3 waited 7ms
+        d.events[4].runq_ns = 2_000_000; // task1 waited 2ms
+        d.runq_measured = true;
+        d.cgroups_recorded = true;
+        d.cgroups = vec![
+            CgroupName {
+                id: 100,
+                path: Some("/system.slice/a.service".into()),
+            },
+            CgroupName {
+                id: 200,
+                path: Some("/evil\x1b[2J\n".into()),
+            },
+            CgroupName {
+                id: 300,
+                path: None,
+            },
+        ];
+        d.validate().unwrap();
+        let r = render_report(&d);
+        let table = section(&r, "cpu by cgroup", "run-queue latency");
+        let lines: Vec<&str> = table.lines().filter(|l| l.contains('%')).collect();
+        // task1 ran 0-9s and 13-14s; task2 9-11s and 12-13s; task3 11-12s.
+        assert!(lines[0].contains("71.43%") && lines[0].contains("/system.slice/a.service"));
+        assert!(lines[0].contains("2.0ms"), "{table}");
+        assert!(
+            lines[1].contains("21.43%") && lines[1].contains("-"),
+            "{table}"
+        );
+        assert!(
+            lines[2].contains("7.14%") && lines[2].contains("7.0ms"),
+            "{table}"
+        );
+        assert!(lines[2].contains("cgroup 300 (removed before the dump)"));
+        // A cgroup path is chosen by whoever can create cgroups.
+        assert!(
+            !table.contains('\x1b') && table.contains("\\u{1b}"),
+            "{table}"
+        );
+        assert!(!render_report(&sample()).contains("cpu by cgroup"));
     }
 
     #[test]

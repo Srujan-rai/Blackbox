@@ -64,6 +64,13 @@ before the dump. The test checks their wait times, exit events, CPU report
 and Perfetto grouping. A second process running the same executable must
 stay outside the recorded group.
 
+Last, the guest mounts cgroup2 and restarts the daemon with `cgroups =
+true`. The same busybox loop runs in two cgroups, then in a third that is
+removed before the dump. Each task's switches must carry its own cgroup ID,
+the dump must name the two live cgroups and the root, keep the removed one
+as an ID without a path, and stay schema 3 with no thread groups. The
+report and Perfetto must show the paths.
+
 ## Independent measurements
 
 Timing checks run separately on KVM. Use a native `perf` binary with

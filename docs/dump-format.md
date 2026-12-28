@@ -31,6 +31,19 @@ because interpreting it as a complete machine-wide trace could attribute
 time to those neighbours. Perfetto uses the TGID as `pid` and the thread ID
 as `tid`.
 
+## cgroup attribution
+
+Dumps recorded with `[bpf].cgroups` set `cgroups_recorded: true`. Each
+switch then carries `prev_cgroup` and `next_cgroup`, the cgroup v2 ID of
+each task at the time of the switch (omitted when 0). `cgroups` lists every
+ID the events mention, sorted, as `{ "id": ..., "path": "/system.slice/x.service" }`;
+`path` is `null` for a cgroup removed before the dump was written.
+
+These fields need no new schema version: they change the meaning of no
+existing field, and a reader that ignores them still computes correct
+totals. A dump without `cgroups_recorded` must not carry cgroup IDs or
+names.
+
 ## Reading `prev_state`
 
 Each event carries the kernel's raw `prev_state` for the outgoing task:

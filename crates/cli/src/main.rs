@@ -249,6 +249,9 @@ fn print_status(info: StatusInfo) {
                 info.filter_pids
             );
         }
+        if info.cgroups {
+            println!("  cgroups         recorded for both tasks of every switch");
+        }
     } else {
         println!("bpf collection    NOT attached");
         match &info.bpf_error {

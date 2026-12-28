@@ -85,6 +85,7 @@ mount -t tmpfs -o size=384m tmpfs /tmp
 mount -t sysfs sysfs /sys
 mount -t debugfs debugfs /sys/kernel/debug
 mount -t tracefs tracefs /sys/kernel/tracing
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
 hostname blackbox-test
 export BLACKBOX_BPF_OBJECT=/blackbox-bpf.o
 export BIN_DIR=/bin

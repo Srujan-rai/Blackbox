@@ -160,10 +160,13 @@ counters for all six hooks to catch a regression.
 ## Wire format
 
 The BPF program emits 64-byte switch records for machine-wide and
-thread-filtered collection. Process filtering appends two 32-bit TGIDs
-to the same layout, for 72 bytes. The collector accepts only the expected
-length for its active mode. In userspace each switch occupies 72 bytes,
-with both TGIDs zero for the basic mode.
+thread-filtered collection. The raw-tracepoint hooks used for process
+filtering and cgroup recording append two 32-bit TGIDs and two 64-bit
+cgroup IDs, for 88 bytes; an older object writes 72 bytes without the
+cgroup IDs. The collector accepts only the lengths for its active mode. In
+userspace each switch occupies 88 bytes, with the extra fields zero when
+not recorded. TGIDs are kept only under `filter_tgids`: a machine-wide
+recording with cgroups zeroes them, so its dump stays schema 3.
 
 ### Process filtering
 
@@ -179,6 +182,16 @@ state directly. Both convert it to the state reported by a formatted
 switch. The lifecycle hooks use the executing task's TGID and store it in
 the formerly reserved word at offset 28. The same filter array holds
 either TIDs or TGIDs for the duration of an attachment.
+
+### cgroup recording
+
+With `[bpf].cgroups` the daemon also resolves `task_struct.cgroups`,
+`css_set.dfl_cgrp`, `cgroup.kn` and `kernfs_node.id` from BTF into the
+`CGROUP_LAYOUT` map, and the raw switch hook follows that chain for both
+tasks. The result equals `bpf_get_current_cgroup_id()` for the current
+task and the inode number of the cgroup's directory. A failed read records
+0 instead of dropping the switch. IDs become paths only at dump time,
+outside the runtime lock, by walking the cgroup2 mount (`cgroupfs.rs`).
 
 ### Formatted scheduler records
 

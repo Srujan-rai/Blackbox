@@ -33,6 +33,8 @@ pub struct OnCpuSlice {
     pub pid: u32,
     /// Process ID if captured. Zero for an ordinary thread-only trace.
     pub tgid: u32,
+    /// cgroup v2 ID when cgroup attribution was recorded, else 0.
+    pub cgroup: u64,
     pub comm: String,
     pub cpu: u32,
     pub start_ns: u64,
@@ -133,6 +135,7 @@ pub(crate) fn reconstruct_switches(
             state.running = Some(OnCpuSlice {
                 pid: ev.next_pid,
                 tgid: ev.next_tgid,
+                cgroup: ev.next_cgroup,
                 comm: ev.next_comm_str().to_owned(),
                 cpu: ev.cpu,
                 start_ns: ev.ts_ns,
@@ -167,6 +170,7 @@ fn push_slice(out: &mut Vec<OnCpuSlice>, prev: &mut Option<OnCpuSlice>, slice: O
     if let Some(last) = prev.as_ref() {
         if last.pid == slice.pid
             && last.tgid == slice.tgid
+            && last.cgroup == slice.cgroup
             && last.cpu == slice.cpu
             && last.end_ns == slice.start_ns
         {
@@ -480,6 +484,7 @@ mod tests {
             OnCpuSlice {
                 pid: 1,
                 tgid: 0,
+                cgroup: 0,
                 comm: "a".into(),
                 cpu: 0,
                 start_ns: 0,
@@ -490,6 +495,7 @@ mod tests {
             OnCpuSlice {
                 pid: 1,
                 tgid: 0,
+                cgroup: 0,
                 comm: "a".into(),
                 cpu: 0,
                 start_ns: 5,
@@ -505,6 +511,7 @@ mod tests {
         OnCpuSlice {
             pid,
             tgid: 0,
+            cgroup: 0,
             comm: "t".into(),
             cpu,
             start_ns,

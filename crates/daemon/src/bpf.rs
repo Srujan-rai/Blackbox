@@ -62,13 +62,16 @@ pub fn read_drops(drops: &PerCpuArray<MapData, u64>) -> (u64, u64) {
 /// long as they want events (the collector thread holds it for its whole
 /// lifetime, which makes shutdown = detach).
 pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
-    load_scoped(bpf_obj, filter_pids, &[])
+    load_scoped(bpf_obj, filter_pids, &[], false)
 }
 
+/// Like [`load_and_attach`], for process scope and cgroup recording. Either
+/// uses the raw-tracepoint programs, which see both tasks' `task_struct`.
 pub(crate) fn load_scoped(
     bpf_obj: &Path,
     filter_pids: &[u32],
     filter_tgids: &[u32],
+    cgroups: bool,
 ) -> Result<Loaded> {
     let mut ebpf =
         aya::Ebpf::load_file(bpf_obj).with_context(|| format!("loading {}", bpf_obj.display()))?;
@@ -90,16 +93,23 @@ pub(crate) fn load_scoped(
     // between attach and map-write would otherwise let a handful of unfiltered
     // records into the trace.
     let has_runq_map = ebpf.map("RUNQ").is_some();
-    let process = !filter_tgids.is_empty();
+    let process = !filter_tgids.is_empty() || cgroups;
     if process {
         // Never silently broaden a requested scope with an older object.
         let mode = ebpf
             .map_mut("GROUP_MODE")
             .context("filter_tgids requires a newer BPF object")?;
         Array::<_, u32>::try_from(mode)?.set(0, 1, 0)?;
-        let layout = crate::task_layout::TaskLayout::load()?;
+        let layout = crate::task_layout::TaskLayout::load(cgroups)?;
         let map = ebpf.map_mut("TASK_LAYOUT").context("missing TASK_LAYOUT")?;
         Array::<_, [u32; 5]>::try_from(map)?.set(0, layout.offsets, 0)?;
+        if let Some(offsets) = layout.cgroups {
+            // An object without the map would record no cgroups at all.
+            let map = ebpf
+                .map_mut("CGROUP_LAYOUT")
+                .context("bpf.cgroups requires a newer BPF object")?;
+            Array::<_, [u32; 5]>::try_from(map)?.set(0, offsets, 0)?;
+        }
         configure_filter(&mut ebpf, filter_tgids)?;
         let switches = raw_program(&mut ebpf, layout.switch_program)?;
         switches.attach("sched_switch")?;

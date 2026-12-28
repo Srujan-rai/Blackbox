@@ -62,6 +62,11 @@ pub struct BpfConfig {
     /// Process IDs. Includes every thread, even ones created after attachment.
     /// Select either individual threads or whole processes.
     pub filter_tgids: Vec<u32>,
+    /// Record each task's cgroup v2 at every switch, so reports can say which
+    /// service or container was busy or starved. Off by default: it reads
+    /// four more kernel pointers per switch. Works machine-wide or with
+    /// `filter_tgids`, not with `filter_pids`.
+    pub cgroups: bool,
 }
 
 /// How many pids `[bpf].filter_pids` may list. Mirrors `FILTER_MAX` in the BPF
@@ -489,6 +494,14 @@ impl Config {
                 "choose either bpf.filter_pids or bpf.filter_tgids".into(),
             ));
         }
+        // Cgroup recording uses the process hooks, which filter by process.
+        if self.bpf.cgroups && !self.bpf.filter_pids.is_empty() {
+            return Err(ConfigError::Invalid(
+                "bpf.cgroups works machine-wide or with bpf.filter_tgids, not with \
+                 bpf.filter_pids"
+                    .into(),
+            ));
+        }
         if self.bpf.filter_tgids.len() > MAX_FILTER_PIDS || self.bpf.filter_tgids.contains(&0) {
             return Err(ConfigError::Invalid(format!(
                 "bpf.filter_tgids accepts up to {MAX_FILTER_PIDS} nonzero process IDs"
@@ -783,6 +796,20 @@ mod tests {
     fn unknown_bpf_key_is_rejected() {
         let err = Config::from_toml("[bpf]\nobject_pathz = \"/x\"\n").unwrap_err();
         assert!(err.to_string().contains("object_pathz"));
+    }
+
+    #[test]
+    fn cgroups_are_off_by_default_and_exclude_thread_filters() {
+        assert!(!Config::default().bpf.cgroups);
+        for (toml, ok) in [
+            ("cgroups = true", true),
+            ("cgroups = true\nfilter_tgids = [19]", true),
+            ("cgroups = true\nfilter_pids = [19]", false),
+        ] {
+            let cfg = Config::from_toml(&format!("[bpf]\n{toml}")).unwrap();
+            assert_eq!(cfg.validate().is_ok(), ok, "{toml}");
+            assert!(Config::from_toml(&cfg.to_toml()).unwrap().bpf.cgroups);
+        }
     }
 
     #[test]

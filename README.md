@@ -67,6 +67,8 @@ longest scheduler delays
 - **Follow an entire process.** Set [`filter_tgids`](docs/configuration.md#process-filter)
   to capture existing and future threads of a process. Reports show CPU
   totals by process and Perfetto groups worker tracks by process ID.
+- **Which service or container.** Set [`cgroups = true`](docs/configuration.md#cgroup-attribution)
+  and the report ranks CPU time and run-queue waits by cgroup v2 path.
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with
   hysteresis (no dump storms), an OOM-kill trigger, an optional run-queue
   latency trigger, or `blackbox dump` on demand.
@@ -183,6 +185,7 @@ keep_last = 10          # retention
 [bpf]
 # filter_pids = [1234]   # individual thread IDs
 # filter_tgids = [1234]  # alternatively, all threads in this process
+# cgroups = true          # rank CPU and waits by service or container
 ```
 
 See [docs/configuration.md](docs/configuration.md) for every option.
@@ -240,7 +243,7 @@ switch rate, not CPU load.
 | Compute-bound workload | +0.2% (noise) |
 | Nothing but context switches (worst case) | +20%, about 0.2 µs per switch; daemon 2.2% of one core |
 | Light desktop use (~10k switches/s) | daemon 0.5% of one core |
-| Memory | Switch history holds up to `max_events x 72 B` of records plus queue overhead |
+| Memory | Switch history holds up to `max_events x 88 B` of records plus queue overhead |
 
 Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md).
 

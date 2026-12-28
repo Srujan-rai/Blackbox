@@ -64,6 +64,11 @@ timestamped_names = true
 # Separate child processes have their own TGIDs.
 # filter_tgids = [1234]
 
+# Record each task's cgroup v2 at every switch, so `blackbox report` can rank
+# CPU time and run-queue waits by service or container. Off by default: it
+# costs a few extra kernel reads per switch. Not combinable with filter_pids.
+# cgroups = false
+
 [ipc]
 # Whether `blackbox dump` and `blackbox stop` require the daemon's owner or
 # root. Access is checked per request via SO_PEERCRED on the control socket

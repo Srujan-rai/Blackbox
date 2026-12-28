@@ -125,10 +125,30 @@ enum SchedArgs<'a> {
         cpu: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         runq_wait_us: Option<f64>,
+        /// The task's cgroup path, or its ID when the path is unknown.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cgroup: Option<CgroupLabel<'a>>,
     },
     Runnable {
         waiting_for_cpu_us: f64,
     },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CgroupLabel<'a> {
+    Path(&'a str),
+    Id(u64),
+}
+
+fn cgroup_label(dump: &Dump, id: u64) -> Option<CgroupLabel<'_>> {
+    if id == 0 {
+        return None;
+    }
+    Some(
+        dump.cgroup_path(id)
+            .map_or(CgroupLabel::Id(id), CgroupLabel::Path),
+    )
 }
 
 fn process_id(tgid: u32, tid: u32) -> u32 {
@@ -197,6 +217,7 @@ impl Serialize for TraceEvents<'_> {
                     cpu: s.cpu,
                     comm: &s.comm,
                     runq_wait_us: s.runq_ns.map(ns_to_us),
+                    cgroup: cgroup_label(dump, s.cgroup),
                 },
             })?;
         }
@@ -305,6 +326,8 @@ mod tests {
             runq_ns: 0,
             prev_tgid: 0,
             next_tgid: 0,
+            prev_cgroup: 0,
+            next_cgroup: 0,
         }
     }
 
@@ -482,6 +505,32 @@ mod tests {
             .unwrap();
         assert_eq!(s["args"]["cpu"], 0);
         assert_eq!(s["args"]["comm"], "task1");
+        assert!(s["args"].get("cgroup").is_none());
+    }
+
+    #[test]
+    fn cgroups_label_slices_by_path_or_id() {
+        let mut d = sample();
+        for e in &mut d.events {
+            e.next_cgroup = if e.next_pid == 1 { 5 } else { 6 };
+        }
+        d.cgroups_recorded = true;
+        d.cgroups = vec![crate::dump::CgroupName {
+            id: 5,
+            path: Some("/a.slice".into()),
+        }];
+        let v = parse(&to_chrome_json(&d).unwrap());
+        let label = |pid: u32| {
+            v["traceEvents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["ph"] == "X" && e["tid"] == pid && e["name"] == "on-cpu")
+                .map(|e| e["args"]["cgroup"].clone())
+                .unwrap()
+        };
+        assert_eq!(label(1), "/a.slice");
+        assert_eq!(label(2), 6);
     }
 
     #[test]

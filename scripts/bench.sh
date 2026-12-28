@@ -25,6 +25,7 @@
 #   PIN_BENCH / PIN_DAEMON   CPU sets for the workload / daemon (needs taskset)
 #   FILTER_PIDS  comma-separated pids; exercises the [bpf] filter_pids knob
 #                (e.g. FILTER_PIDS=999999 to prove a filtered daemon is idle)
+#   CGROUPS=1    record cgroups ([bpf] cgroups = true); not with FILTER_PIDS
 #   KEEP      where to copy the traced dump (default: ./blackbox-bench-traced.json)
 set -euo pipefail
 
@@ -132,6 +133,8 @@ EOF
 if [ -n "${FILTER_PIDS:-}" ]; then
   filter_array=$(echo "$FILTER_PIDS" | tr -d '[:space:]' | sed 's/,/, /g')
   printf '[bpf]\nfilter_pids = [%s]\n' "$filter_array" >> "$WORK/config.toml"
+elif [ "${CGROUPS:-0}" = 1 ]; then
+  printf '[bpf]\ncgroups = true\n' >> "$WORK/config.toml"
 fi
 
 "${DAEMON_CMD[@]}" --config "$WORK/config.toml" >"$WORK/daemon.log" 2>&1 &
@@ -153,6 +156,9 @@ done
 grep -qE "^  pid +$DAEMON_PID$" <<<"$status" || die "connected to a different daemon"
 if [ -n "${FILTER_PIDS:-}" ]; then
   grep -Fq "pid(s): [$filter_array]" <<<"$status" || die "PID filter was not applied"
+fi
+if [ "${CGROUPS:-0}" = 1 ]; then
+  grep -q "cgroups         recorded" <<<"$status" || die "cgroup recording was not applied"
 fi
 echo "daemon attached (pid $DAEMON_PID)"
 

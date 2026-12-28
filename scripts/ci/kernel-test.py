@@ -143,9 +143,55 @@ def process_scope():
         print("Process scope passed for worker TIDs", sorted(tids))
 
 
+def cgroup_attribution():
+    # The same executable in two cgroups must be told apart, and a cgroup
+    # removed before the dump keeps its ID without a path.
+    root = Path("/sys/fs/cgroup")
+    groups = {name: root / name for name in ("svc-a", "svc-b", "gone")}
+    for group in groups.values():
+        group.mkdir()
+    ids = {name: group.stat().st_ino for name, group in groups.items()}
+    config = Path("/tmp/cgroups.toml")
+    config.write_text("[bpf]\ncgroups = true\n")
+    spin = "echo $$ > {}/cgroup.procs; i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done"
+    with recording("--config", config) as status:
+        assert "cgroups         recorded" in status
+        children = {}
+        for name, group in groups.items():
+            with subprocess.Popen(["/bin/busybox", "sh", "-c", spin.format(group)]) as child:
+                assert child.wait(timeout=30) == 0
+            children[name] = child.pid
+        groups["gone"].rmdir()
+        time.sleep(0.2)
+        path = "/tmp/cgroups.json"
+        cli("dump", "-o", path)
+    dump = json.loads(Path(path).read_text())
+    assert dump["schema_version"] == 3 and dump["cgroups_recorded"]
+    assert "filter_tgids" not in dump
+    assert all("prev_tgid" not in e and "next_tgid" not in e for e in dump["events"])
+    assert all(not e.get("tgid") for e in dump["lifecycle"])
+    names = {c["id"]: c["path"] for c in dump["cgroups"]}
+    for name, pid in children.items():
+        seen = {e["next_cgroup"] for e in dump["events"] if e["next_pid"] == pid}
+        assert ids[name] in seen, (name, seen, ids)
+        assert all(e["prev_cgroup"] in seen for e in dump["events"] if e["prev_pid"] == pid)
+    assert names[ids["svc-a"]] == "/svc-a" and names[ids["svc-b"]] == "/svc-b", names
+    assert names[ids["gone"]] is None, names
+    assert names[root.stat().st_ino] == "/", names
+    report = cli("report", path)
+    assert "cpu by cgroup" in report and "/svc-a" in report and "/svc-b" in report
+    assert f"cgroup {ids['gone']} (removed before the dump)" in report
+    trace = json.loads(cli("report", path, "--perfetto"))
+    labels = {e["args"].get("cgroup") for e in trace["traceEvents"]
+              if e.get("name") == "on-cpu" and e["tid"] == children["svc-a"]}
+    assert "/svc-a" in labels, labels
+    print("Cgroup attribution passed for", {n: ids[n] for n in groups})
+
+
 smoke()
 if mode == "smoke":
     process_scope()
+    cgroup_attribution()
 elif mode == "bench":
     for pid in ("", "999999"):
         subprocess.run(["bash", "/bench.sh"], check=True,

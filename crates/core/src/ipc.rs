@@ -64,6 +64,9 @@ pub struct StatusInfo {
     /// False with an older BPF object. `#[serde(default)]` for older daemons.
     #[serde(default)]
     pub runq_measured: bool,
+    /// Whether each switch records both tasks' cgroups (`[bpf].cgroups`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cgroups: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +122,7 @@ mod tests {
             filter_pids: vec![42, 43],
             filter_tgids: Box::default(),
             runq_measured: false,
+            cgroups: false,
         });
         let text = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<Response>(&text).unwrap() {
