@@ -188,10 +188,65 @@ def cgroup_attribution():
     print("Cgroup attribution passed for", {n: ids[n] for n in groups})
 
 
+def cgroup_scope():
+    # Only /svc-a and /later and below. /later does not exist at startup, a
+    # child cgroup appears after attachment, and /svc-a is recreated with a
+    # new ID as `systemctl restart` does. /svc-b runs the same loop outside.
+    root = Path("/sys/fs/cgroup")
+    for name in ("svc-a", "svc-b"):
+        (root / name).mkdir(exist_ok=True)
+    config = Path("/tmp/scope.toml")
+    config.write_text('[bpf]\nfilter_cgroups = ["/svc-a", "/later"]\n')
+    spin = "echo $$ > {}/cgroup.procs; i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done"
+
+    def run(group):
+        with subprocess.Popen(["/bin/busybox", "sh", "-c", spin.format(group)]) as child:
+            assert child.wait(timeout=30) == 0
+        return child.pid
+
+    with recording("--config", config) as status:
+        assert "cgroups /svc-a, /later and below" in status, status
+        assert "not present     /later" in status, status
+        (root / "svc-a" / "child").mkdir()
+        kept = {"child": run(root / "svc-a" / "child")}
+        outside = run(root / "svc-b")
+        (root / "svc-a" / "child").rmdir()
+        old_id = (root / "svc-a").stat().st_ino
+        (root / "svc-a").rmdir()
+        (root / "svc-a").mkdir()
+        (root / "later").mkdir()
+        assert (root / "svc-a").stat().st_ino != old_id
+        time.sleep(1.2)  # two refresh periods
+        assert "not present" not in cli("status")
+        kept["restarted"] = run(root / "svc-a")
+        kept["later"] = run(root / "later")
+        time.sleep(0.2)
+        path = "/tmp/scope.json"
+        cli("dump", "-o", path)
+    dump = json.loads(Path(path).read_text())
+    assert dump["schema_version"] == 5 and dump["filter_cgroups"] == ["/svc-a", "/later"]
+    names = {c["id"]: c["path"] for c in dump["cgroups"]}
+    for name, pid in kept.items():
+        ids = {e["next_cgroup"] for e in dump["events"] if e["next_pid"] == pid}
+        assert ids and 0 not in ids, (name, ids)
+        assert any(e["pid"] == pid and e["kind"] == "exit" for e in dump["lifecycle"]), name
+    assert names[next(e["next_cgroup"] for e in dump["events"]
+                      if e["next_pid"] == kept["later"])] == "/later"
+    assert all(e.get("next_cgroup", 0) == 0 for e in dump["events"] if e["next_pid"] == outside)
+    assert all(e.get("prev_cgroup", 0) == 0 for e in dump["events"] if e["prev_pid"] == outside)
+    assert all(e["pid"] != outside for e in dump["lifecycle"])
+    assert "/svc-b" not in names.values(), names
+    report = cli("report", path)
+    assert "cgroups /svc-a, /later and below" in report and "/later" in report
+    assert f"pid {outside} " not in report, report
+    print("Cgroup scope passed for", kept, "outside", outside)
+
+
 smoke()
 if mode == "smoke":
     process_scope()
     cgroup_attribution()
+    cgroup_scope()
 elif mode == "bench":
     for pid in ("", "999999"):
         subprocess.run(["bash", "/bench.sh"], check=True,

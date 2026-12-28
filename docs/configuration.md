@@ -38,6 +38,7 @@ timestamped_names = true
 # filter_pids = [1234, 5678]   # individual thread IDs
 # filter_tgids = [1234]        # alternatively, whole processes
 # cgroups      = false         # record each task's cgroup v2 at every switch
+# filter_cgroups = ["/system.slice/nginx.service"]  # or only these cgroups
 
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
@@ -157,6 +158,30 @@ cgroup; the daemon logs this at startup.
 Like process filtering, it needs kernel BTF and a matching BPF object. If
 either is unavailable the daemon reports the failure in `blackbox status`
 and leaves collection disabled.
+
+## cgroup filter
+
+Set `[bpf].filter_cgroups` to record only tasks in those cgroup v2 paths or
+any cgroup below them. Paths are relative to the cgroup2 mount, as
+`systemd-cgls` or `/proc/<pid>/cgroup` show them:
+
+```toml
+[bpf]
+filter_cgroups = ["/system.slice/nginx.service", "/kubepods.slice"]
+```
+
+- A task counts when its cgroup, or any parent up to 24 levels, is listed.
+  Child cgroups created later are included.
+- `systemctl restart` removes a unit's cgroup and creates a new one with a
+  new ID. The daemon resolves the paths again every 0.5 s, so a restarted
+  service is recorded again within about half a second.
+- A path that does not exist yet is allowed: `blackbox status` lists it as
+  `not present`, and it is recorded once created. Check that line for typos.
+- It implies `cgroups = true`, and excludes `filter_pids` and
+  `filter_tgids`. Up to 32 paths; `/` itself, `.` and `..` are rejected.
+- Like the PID filter, only selected tasks have complete histories. The
+  other side of a kept switch carries cgroup 0 and is left out of CPU and
+  wait statistics. Dumps use [schema 5](dump-format.md#cgroup-scoped-traces).
 
 ## PID filter
 

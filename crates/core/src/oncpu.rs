@@ -96,7 +96,7 @@ impl<S> TaskGap<S> {
 /// switch. The resulting undercount is bounded by the window, and is reported
 /// as such rather than being papered over.
 pub fn reconstruct(events: &[SchedSwitch], window_end_ns: u64) -> Vec<OnCpuSlice> {
-    reconstruct_switches(events.iter().copied(), window_end_ns, &[], &[])
+    reconstruct_switches(events.iter().copied(), window_end_ns, &[], &[], false)
 }
 
 /// Pair switches as they arrive. Keep just one open slice per CPU instead of
@@ -106,6 +106,7 @@ pub(crate) fn reconstruct_switches(
     window_end_ns: u64,
     filter_pids: &[u32],
     filter_tgids: &[u32],
+    cgroup_scoped: bool,
 ) -> Vec<OnCpuSlice> {
     #[derive(Default)]
     struct CpuState {
@@ -131,6 +132,7 @@ pub(crate) fn reconstruct_switches(
         // even when the same neighbour happens to appear on both sides.
         if (filter_pids.is_empty() || filter_pids.contains(&ev.next_pid))
             && (filter_tgids.is_empty() || filter_tgids.contains(&ev.next_tgid))
+            && (!cgroup_scoped || ev.next_cgroup != 0)
         {
             state.running = Some(OnCpuSlice {
                 pid: ev.next_pid,

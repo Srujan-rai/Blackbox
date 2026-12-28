@@ -235,7 +235,18 @@ fn print_status(info: StatusInfo) {
         } else {
             println!("  runq latency    not measured (older BPF object or no wakeup tracepoints)");
         }
-        if !info.filter_tgids.is_empty() {
+        if let Some(scope) = &info.cgroup_scope {
+            println!(
+                "  scope           cgroups {} and below",
+                scope.paths.join(", ")
+            );
+            if !scope.missing.is_empty() {
+                println!(
+                    "  not present     {} (recorded once created)",
+                    scope.missing.join(", ")
+                );
+            }
+        } else if !info.filter_tgids.is_empty() {
             println!(
                 "  scope           all threads of process(es) {:?}",
                 info.filter_tgids
@@ -295,7 +306,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Start { config, foreground } => start(&config, foreground, socket)?,
         Cmd::Status => match send_request(socket, &Request::Status)? {
-            Response::Status(info) => print_status(info),
+            Response::Status(info) => print_status(*info),
             Response::Error(e) => anyhow::bail!(e),
             _ => anyhow::bail!("unexpected response from daemon"),
         },

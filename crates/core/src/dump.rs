@@ -32,6 +32,14 @@ pub const SCHEMA_VERSION: u32 = 3;
 /// mistakenly count the unselected side of a switch as a complete stream.
 pub const PROCESS_SCHEMA_VERSION: u32 = 4;
 
+/// Only cgroup-scoped dumps (`[bpf].filter_cgroups`) require this version.
+/// The side of a switch outside the selected cgroups carries cgroup ID 0,
+/// and an older reader would count its partial history as complete.
+pub const CGROUP_SCHEMA_VERSION: u32 = 5;
+
+/// The newest schema this build reads.
+pub const MAX_SCHEMA_VERSION: u32 = CGROUP_SCHEMA_VERSION;
+
 /// The oldest schema this build can still read.
 pub const MIN_SCHEMA_VERSION: u32 = 1;
 
@@ -206,6 +214,11 @@ pub struct Dump {
     /// Every cgroup ID the events mention, with its path. Sorted by ID.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cgroups: Vec<CgroupName>,
+    /// Cgroup-scoped recordings (schema 5): the configured paths. A task
+    /// in one of them or below has a nonzero cgroup ID on its side of each
+    /// switch; the other side reads 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filter_cgroups: Vec<String>,
 }
 
 /// Host facts worth having next to every dump, since a trace without them is
@@ -253,13 +266,24 @@ impl Dump {
             self.window.end_monotonic_ns,
             &self.filter_pids,
             &self.filter_tgids,
+            !self.filter_cgroups.is_empty(),
         )
     }
 
-    pub(crate) fn tracks(&self, pid: u32, tgid: u32) -> bool {
+    /// True when this side of a switch belongs to a task whose whole switch
+    /// history was recorded.
+    pub(crate) fn tracks(&self, pid: u32, tgid: u32, cgroup: u64) -> bool {
         pid != crate::IDLE_PID
             && (self.filter_pids.is_empty() || self.filter_pids.contains(&pid))
             && (self.filter_tgids.is_empty() || self.filter_tgids.contains(&tgid))
+            && (self.filter_cgroups.is_empty() || cgroup != 0)
+    }
+
+    /// True when the recording kept only part of the machine.
+    pub fn scoped(&self) -> bool {
+        !self.filter_pids.is_empty()
+            || !self.filter_tgids.is_empty()
+            || !self.filter_cgroups.is_empty()
     }
 
     /// Pair switch-outs and switch-ins by task, independently of CPU slices.
@@ -278,13 +302,13 @@ impl Dump {
                     off_cpu.remove(&life.peer_pid);
                 }
             }
-            if self.tracks(ev.prev_pid, ev.prev_tgid) {
+            if self.tracks(ev.prev_pid, ev.prev_tgid, ev.prev_cgroup) {
                 off_cpu.insert(ev.prev_pid, ev);
             }
             let previous = off_cpu
                 .remove(&ev.next_pid)
                 .filter(|e| e.prev_tgid == ev.next_tgid);
-            let wait = if self.tracks(ev.next_pid, ev.next_tgid) {
+            let wait = if self.tracks(ev.next_pid, ev.next_tgid, ev.next_cgroup) {
                 u64::from(ev.runq_ns)
             } else {
                 0
@@ -316,10 +340,9 @@ impl Dump {
     /// Called on load so a corrupt or foreign file fails with a clear message
     /// instead of producing a plausible-looking but wrong report.
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version > PROCESS_SCHEMA_VERSION || self.schema_version < MIN_SCHEMA_VERSION
-        {
+        if self.schema_version > MAX_SCHEMA_VERSION || self.schema_version < MIN_SCHEMA_VERSION {
             return Err(format!(
-                "unsupported schema_version {} (this build understands {}..={PROCESS_SCHEMA_VERSION})",
+                "unsupported schema_version {} (this build understands {}..={MAX_SCHEMA_VERSION})",
                 self.schema_version, MIN_SCHEMA_VERSION
             ));
         }
@@ -341,9 +364,9 @@ impl Dump {
             if self.events.iter().any(|e| {
                 (e.prev_pid == 0) != (e.prev_tgid == 0)
                     || (e.next_pid == 0) != (e.next_tgid == 0)
-                    || (e.runq_ns != 0 && !self.tracks(e.next_pid, e.next_tgid))
-                    || (!self.tracks(e.prev_pid, e.prev_tgid)
-                        && !self.tracks(e.next_pid, e.next_tgid))
+                    || (e.runq_ns != 0 && !self.tracks(e.next_pid, e.next_tgid, 0))
+                    || (!self.tracks(e.prev_pid, e.prev_tgid, 0)
+                        && !self.tracks(e.next_pid, e.next_tgid, 0))
             }) {
                 return Err("missing or inconsistent thread group in process-scoped switch".into());
             }
@@ -355,6 +378,24 @@ impl Dump {
                 .any(|e| e.prev_tgid != 0 || e.next_tgid != 0)
         {
             return Err("process scope requires schema 4".into());
+        }
+        if self.schema_version == CGROUP_SCHEMA_VERSION {
+            if self.filter_cgroups.is_empty()
+                || self.filter_cgroups.len() > crate::config::MAX_FILTER_PIDS
+                || !self.cgroups_recorded
+                || !self.filter_pids.is_empty()
+            {
+                return Err("invalid cgroup filter in schema 5".into());
+            }
+            if self.events.iter().any(|e| {
+                (e.runq_ns != 0 && !self.tracks(e.next_pid, e.next_tgid, e.next_cgroup))
+                    || (!self.tracks(e.prev_pid, e.prev_tgid, e.prev_cgroup)
+                        && !self.tracks(e.next_pid, e.next_tgid, e.next_cgroup))
+            }) {
+                return Err("switch outside the selected cgroups".into());
+            }
+        } else if !self.filter_cgroups.is_empty() {
+            return Err("cgroup scope requires schema 5".into());
         }
         if self.cgroups_recorded {
             if self.cgroups.iter().any(|c| c.id == 0)
@@ -427,6 +468,7 @@ impl Dump {
             filter_tgids: Vec::new(),
             cgroups_recorded: false,
             cgroups: Vec::new(),
+            filter_cgroups: Vec::new(),
         }
     }
 
@@ -824,6 +866,70 @@ mod tests {
         d.cgroups_recorded = false;
         d.events[1].next_cgroup = 0;
         assert!(d.validate().is_err(), "names without the flag");
+    }
+
+    /// pid 1 runs in the selected cgroup 300; pid 2 is outside it, so the
+    /// BPF program leaves its side of each switch at cgroup 0.
+    fn cgroup_scoped() -> Dump {
+        let mut d = dump();
+        d.schema_version = CGROUP_SCHEMA_VERSION;
+        d.filter_cgroups = vec!["/svc".into()];
+        d.cgroups_recorded = true;
+        d.runq_measured = true;
+        for e in &mut d.events {
+            e.prev_cgroup = if e.prev_pid == 1 { 300 } else { 0 };
+            e.next_cgroup = if e.next_pid == 1 { 300 } else { 0 };
+            e.runq_ns = if e.next_pid == 1 { 4000 } else { 0 };
+        }
+        d.cgroups = vec![CgroupName {
+            id: 300,
+            path: Some("/svc/worker".into()),
+        }];
+        d
+    }
+
+    #[test]
+    fn cgroup_scope_counts_only_selected_tasks() {
+        let d: Dump =
+            serde_json::from_slice(&serde_json::to_vec(&cgroup_scoped()).unwrap()).unwrap();
+        d.validate().unwrap();
+        let slices = d.slices();
+        assert!(!slices.is_empty() && slices.iter().all(|s| s.pid == 1 && s.cgroup == 300));
+        assert!(d.gaps().iter().all(|g| g.pid == 1));
+        let report = crate::report::render_report(&d);
+        assert!(report.contains("cgroups /svc and below"), "{report}");
+        assert!(report.contains("share of CPU time recorded for the selected tasks"));
+        assert!(!report.contains("task2"), "{report}");
+        let trace = crate::perfetto::to_chrome_json(&d).unwrap();
+        assert!(trace.contains("/svc/worker") && !trace.contains("task2"));
+    }
+
+    #[test]
+    fn cgroup_scope_rejects_unselected_switches_and_misfiled_versions() {
+        let mut d = cgroup_scoped();
+        d.events[1].prev_cgroup = 0;
+        d.events[1].next_cgroup = 0;
+        assert!(d
+            .validate()
+            .unwrap_err()
+            .contains("outside the selected cgroups"));
+
+        let mut d = cgroup_scoped();
+        d.events[1].runq_ns = 5; // a wait for unselected pid 2
+        assert!(d.validate().is_err());
+
+        let mut d = cgroup_scoped();
+        d.schema_version = SCHEMA_VERSION;
+        assert!(d.validate().unwrap_err().contains("schema 5"));
+
+        let mut d = cgroup_scoped();
+        d.filter_cgroups.clear();
+        assert!(d.validate().is_err());
+
+        let mut d = cgroup_scoped();
+        d.cgroups_recorded = false;
+        assert!(d.validate().is_err());
+        assert!(cgroup_scoped().validate().is_ok());
     }
 
     #[test]

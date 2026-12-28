@@ -43,6 +43,7 @@ pub struct Runtime {
     bpf_attached: bool,
     bpf_error: Option<String>,
     runq_measured: bool,
+    missing_cgroups: Vec<String>,
 }
 
 /// Everything a dump needs, copied out of the runtime under its lock.
@@ -59,6 +60,7 @@ pub struct Capture {
     filter_pids: Vec<u32>,
     filter_tgids: Vec<u32>,
     cgroups: bool,
+    filter_cgroups: Vec<String>,
     max_duration_ns: u64,
     events: Vec<SchedSwitch>,
     lifecycle: Vec<LifecycleEvent>,
@@ -134,6 +136,10 @@ impl Capture {
             dump.schema_version = blackbox_core::dump::PROCESS_SCHEMA_VERSION;
             dump.filter_tgids = self.filter_tgids;
         }
+        if !self.filter_cgroups.is_empty() {
+            dump.schema_version = blackbox_core::dump::CGROUP_SCHEMA_VERSION;
+            dump.filter_cgroups = self.filter_cgroups;
+        }
         dump
     }
 }
@@ -185,6 +191,7 @@ impl Runtime {
             bpf_attached: false,
             bpf_error: None,
             runq_measured: false,
+            missing_cgroups: Vec::new(),
         }
     }
 
@@ -271,6 +278,15 @@ impl Runtime {
     }
 
     /// Record whether the attached object measures run-queue latency.
+    /// Configured `filter_cgroups` paths that do not exist right now.
+    pub fn missing_cgroups(&self) -> &[String] {
+        &self.missing_cgroups
+    }
+
+    pub fn set_missing_cgroups(&mut self, missing: Vec<String>) {
+        self.missing_cgroups = missing;
+    }
+
     pub fn set_runq_measured(&mut self, measured: bool) {
         self.runq_measured = measured;
     }
@@ -327,7 +343,8 @@ impl Runtime {
             filter_tgids: self.config.bpf.filter_tgids.clone(),
             // From the config, not the collector's state: events recorded
             // before a collector failure still carry their cgroups.
-            cgroups: self.config.bpf.cgroups,
+            cgroups: self.config.bpf.records_cgroups(),
+            filter_cgroups: self.config.bpf.filter_cgroups.clone(),
             max_duration_ns: self.history.max_duration_ns(),
             trigger: TriggerInfo {
                 reason: trigger_reason.to_string(),

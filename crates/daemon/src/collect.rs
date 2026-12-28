@@ -19,7 +19,7 @@ use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags};
 use std::os::fd::AsFd;
 
-use crate::bpf::{describe_failure, load_scoped, Loaded};
+use crate::bpf::{describe_failure, load_scoped, set_cgroup_filter, CgroupMode, Loaded};
 use crate::runtime::{persist, Runtime};
 
 /// What the IPC thread and both workers share.
@@ -104,6 +104,22 @@ const IDLE_POLL_MS: u16 = 250;
 /// It takes over 10M switches/s to fill it in that time.
 const COALESCE: Duration = Duration::from_millis(10);
 
+/// How often `[bpf].filter_cgroups` paths are resolved again. A restarted
+/// service is recorded again at most this long after its new cgroup appears.
+const CGROUP_REFRESH: Duration = Duration::from_millis(500);
+
+/// Record which configured cgroup paths do not exist, for `status`. Only
+/// takes the lock when the answer changed.
+fn note_missing_cgroups(runtime: &SharedRuntime, missing: &[String]) {
+    let mut rt = lock_runtime(runtime);
+    if rt.missing_cgroups() != missing {
+        if !missing.is_empty() {
+            eprintln!("blackboxd: selected cgroups not present (yet): {missing:?}");
+        }
+        rt.set_missing_cgroups(missing.to_vec());
+    }
+}
+
 /// Events decoded before the runtime lock is taken to push them. Bounds how
 /// long the collector can spend outside the lock (and how much it can hold)
 /// even during a burst.
@@ -124,14 +140,30 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     // Thread groups are kept only when a process filter asked for them: a
     // machine-wide trace with them would claim a scope it was not given.
     let scoped = !cfg.filter_tgids.is_empty();
-    let process = scoped || cfg.cgroups;
+    let cgroups = cfg.records_cgroups();
+    let process = scoped || cgroups;
+    // Paths are resolved again while running: restarting a service removes
+    // its cgroup and creates a new one with a new ID.
+    let mut cgroup_ids = Vec::new();
+    let mode = if cfg.filter_cgroups.is_empty() {
+        if cgroups {
+            CgroupMode::Record
+        } else {
+            CgroupMode::Off
+        }
+    } else {
+        let (ids, missing) = crate::cgroupfs::resolve(&cfg.filter_cgroups);
+        note_missing_cgroups(&runtime, &missing);
+        cgroup_ids = ids.clone();
+        CgroupMode::Filter(ids)
+    };
     let Loaded {
-        ebpf: _ebpf,
+        mut ebpf,
         events: mut ringbuf,
         mut lifecycle,
         drops,
         runq,
-    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids, cfg.cgroups) {
+    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids, mode) {
         Ok(loaded) => loaded,
         Err(err) => {
             let reason = describe_failure(&err, &object);
@@ -166,14 +198,21 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         );
     }
     let mut last_drop_read = Instant::now();
-    if cfg.cgroups {
+    let mut last_cgroup_check = Instant::now();
+    let mut cgroup_generation = 1;
+    if !cfg.filter_cgroups.is_empty() {
+        eprintln!(
+            "blackboxd: recording only cgroups {:?} and below",
+            cfg.filter_cgroups
+        );
+    } else if cgroups {
         eprintln!("blackboxd: recording each task's cgroup at every switch");
-        if !crate::cgroupfs::v2_mounted() {
-            eprintln!(
-                "blackboxd: no cgroup2 mount found; every task will be reported in the \
-                 root cgroup and paths cannot be resolved"
-            );
-        }
+    }
+    if cgroups && !crate::cgroupfs::v2_mounted() {
+        eprintln!(
+            "blackboxd: no cgroup2 mount found; every task will be reported in the \
+             root cgroup and paths cannot be resolved"
+        );
     }
     if scoped {
         eprintln!(
@@ -200,7 +239,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         );
     }
 
-    // `_ebpf` is bound (not the bare `_` pattern, which would drop it
+    // `ebpf` is bound (not the bare `_` pattern, which would drop it
     // immediately): it owns the programs' links, so it must live until this
     // function returns. Dropping it at the end of the scope is what detaches
     // the tracepoints — shutdown = detach.
@@ -268,7 +307,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             let switch = if process {
                 SchedSwitch::from_process_bytes(&item).map(|e| {
                     let e = if scoped { e } else { e.with_tgids(0, 0) };
-                    if cfg.cgroups {
+                    if cgroups {
                         e
                     } else {
                         e.with_cgroups(0, 0)
@@ -333,6 +372,23 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
                 let (sched, life) = crate::bpf::read_drops(drops);
                 lock_runtime(&runtime).set_kernel_drops(sched, life);
             }
+        }
+
+        if !cfg.filter_cgroups.is_empty() && last_cgroup_check.elapsed() >= CGROUP_REFRESH {
+            last_cgroup_check = Instant::now();
+            let (ids, missing) = crate::cgroupfs::resolve(&cfg.filter_cgroups);
+            if ids != cgroup_ids {
+                cgroup_generation += 1;
+                match set_cgroup_filter(&mut ebpf, &cgroup_ids, &ids, cgroup_generation) {
+                    Ok(()) => {
+                        eprintln!("blackboxd: selected cgroup IDs are now {ids:?}");
+                        cgroup_ids = ids;
+                    }
+                    // Kept as is; the next check tries again.
+                    Err(err) => eprintln!("blackboxd: cannot update the cgroup filter: {err:#}"),
+                }
+            }
+            note_missing_cgroups(&runtime, &missing);
         }
 
         if batch.is_empty() && lifecycle_batch.is_empty() {

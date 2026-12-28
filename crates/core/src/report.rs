@@ -38,7 +38,7 @@ pub fn render_report(dump: &Dump) -> String {
 pub fn render_report_with(dump: &Dump, opts: ReportOptions) -> String {
     let mut out = String::new();
     let slices = dump.slices();
-    let filtered = !dump.filter_pids.is_empty() || !dump.filter_tgids.is_empty();
+    let filtered = dump.scoped();
 
     header(&mut out, dump);
     integrity(&mut out, dump, &slices);
@@ -69,6 +69,14 @@ fn header(out: &mut String, dump: &Dump) {
             out,
             "scope",
             &format!("all threads of process(es) {:?}", dump.filter_tgids),
+        );
+    }
+    if !dump.filter_cgroups.is_empty() {
+        let paths: Vec<_> = dump.filter_cgroups.iter().map(|p| printable(p)).collect();
+        kv(
+            out,
+            "scope",
+            &format!("cgroups {} and below", paths.join(", ")),
         );
     }
     if !dump.filter_pids.is_empty() {
@@ -286,7 +294,9 @@ fn cgroup_table(out: &mut String, dump: &Dump, slices: &[OnCpuSlice], opts: Repo
     if dump.runq_measured {
         for e in &dump.events {
             // Same rule as the run-queue section: measured, and a tracked task.
-            if e.runq_ns != crate::event::RUNQ_UNKNOWN && dump.tracks(e.next_pid, e.next_tgid) {
+            if e.runq_ns != crate::event::RUNQ_UNKNOWN
+                && dump.tracks(e.next_pid, e.next_tgid, e.next_cgroup)
+            {
                 let waits = &mut rows.entry(e.next_cgroup).or_default().waits;
                 waits.push(u64::from(e.runq_ns));
             }
@@ -350,7 +360,9 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
     // pid -> (comm, total, count, max)
     let mut per_task = HashMap::new();
     for e in &dump.events {
-        if e.runq_ns == crate::event::RUNQ_UNKNOWN || !dump.tracks(e.next_pid, e.next_tgid) {
+        if e.runq_ns == crate::event::RUNQ_UNKNOWN
+            || !dump.tracks(e.next_pid, e.next_tgid, e.next_cgroup)
+        {
             continue;
         }
         let w = u64::from(e.runq_ns);

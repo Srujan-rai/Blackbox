@@ -4,17 +4,40 @@
 
 use super::*;
 use aya_ebpf::helpers::bpf_probe_read_kernel;
+use aya_ebpf::helpers::gen::bpf_get_current_task;
 use aya_ebpf::macros::raw_tracepoint;
+use aya_ebpf::maps::HashMap;
 use aya_ebpf::programs::RawTracePointContext;
 
 #[map]
 static TASK_LAYOUT: Array<[u32; 5]> = Array::with_max_entries(1, 0);
 
-/// Set by the daemon only when `[bpf].cgroups` is on: `[1, task.cgroups,
-/// css_set.dfl_cgrp, cgroup.kn, kernfs_node.id]` from this kernel's BTF.
-/// All zero (the default) records no cgroups and costs no reads.
+/// Set by the daemon only when cgroups are recorded: `[mode, task.cgroups,
+/// css_set.dfl_cgrp, cgroup.kn, kernfs_node.id, kernfs_node.parent]` from
+/// this kernel's BTF. Mode 0 (the default) records no cgroups and costs no
+/// reads, 1 records them, [`CGROUP_FILTERED`] also filters by them.
 #[map]
-static CGROUP_LAYOUT: Array<[u32; 5]> = Array::with_max_entries(1, 0);
+static CGROUP_LAYOUT: Array<[u32; 6]> = Array::with_max_entries(1, 0);
+
+pub(crate) const CGROUP_FILTERED: u32 = 2;
+
+/// IDs of the cgroups selected by `[bpf].filter_cgroups`. The daemon
+/// replaces them when a selected path is recreated with a new ID.
+#[map]
+static CGROUP_FILTER: HashMap<u64, u8> = HashMap::with_max_entries(64, 0);
+
+/// Bumped by the daemon after each change to `CGROUP_FILTER`.
+#[map]
+static CGROUP_GEN: Array<u64> = Array::with_max_entries(1, 0);
+
+/// Whether a cgroup is selected, cached per ID as `generation << 1 | keep`.
+/// The ancestry of a cgroup never changes and IDs are never reused, so an
+/// entry is stale only when the selection changed since it was written.
+#[map]
+static CGROUP_KEEP: LruHashMap<u64, u64> = LruHashMap::with_max_entries(16384, 0);
+
+/// Levels walked from a task's cgroup towards the root.
+const MAX_CGROUP_DEPTH: usize = 24;
 
 #[repr(C)]
 struct ProcessSwitch {
@@ -28,22 +51,68 @@ struct ProcessSwitch {
 // Mirrors blackbox_core::event::SchedSwitch, cgroup IDs included.
 const _: () = assert!(core::mem::size_of::<ProcessSwitch>() == 88);
 
-/// The cgroup v2 ID of `task`: the same value `bpf_get_current_cgroup_id`
-/// returns for the current task, and the inode of its cgroup directory.
-/// 0 when cgroups are not recorded or a read fails; a missing label must not
-/// cost the switch itself.
+/// A task's cgroup: its kernfs node and ID. The ID is the same value
+/// `bpf_get_current_cgroup_id` returns for the current task, and the inode
+/// of its cgroup directory. `(0, 0)` when cgroups are not recorded or a read
+/// fails; a missing label must not cost the switch itself.
 #[inline(always)]
-fn cgroup_id(task: u64, layout: &[u32; 5]) -> u64 {
+fn cgroup_of(task: u64, layout: &[u32; 6]) -> (u64, u64) {
     if layout[0] == 0 {
-        return 0;
+        return (0, 0);
     }
-    let id = || -> Option<u64> {
+    let lookup = || -> Option<(u64, u64)> {
         let css_set = read::<u64>(task, layout[1])?;
         let cgroup = read::<u64>(css_set, layout[2])?;
         let node = read::<u64>(cgroup, layout[3])?;
-        read::<u64>(node, layout[4])
+        Some((node, read::<u64>(node, layout[4])?))
     };
-    id().unwrap_or(0)
+    lookup().unwrap_or((0, 0))
+}
+
+/// True when the cgroup at `node` (ID `id`) or one of its ancestors is
+/// selected. Cached, so the walk runs once per cgroup and selection.
+#[inline(always)]
+fn selected(node: u64, id: u64, layout: &[u32; 6]) -> bool {
+    if id == 0 {
+        return false;
+    }
+    let generation = CGROUP_GEN.get(0).copied().unwrap_or(0);
+    if let Some(entry) = unsafe { CGROUP_KEEP.get(&id) } {
+        if *entry >> 1 == generation {
+            return *entry & 1 == 1;
+        }
+    }
+    let mut current = node;
+    let mut current_id = id;
+    let mut keep = false;
+    for _ in 0..MAX_CGROUP_DEPTH {
+        if unsafe { CGROUP_FILTER.get(&current_id) }.is_some() {
+            keep = true;
+            break;
+        }
+        // A failed read leaves the answer unknown, so it is not cached.
+        let Some(parent) = read::<u64>(current, layout[5]) else {
+            return false;
+        };
+        if parent == 0 {
+            break;
+        }
+        let Some(parent_id) = read::<u64>(parent, layout[4]) else {
+            return false;
+        };
+        current = parent;
+        current_id = parent_id;
+    }
+    let _ = CGROUP_KEEP.insert(&id, &(generation << 1 | keep as u64), 0);
+    keep
+}
+
+/// Lifecycle hooks run in the subject's context (the parent for a fork).
+#[inline(always)]
+pub(crate) fn current_selected() -> bool {
+    let layout = CGROUP_LAYOUT.get(0).copied().unwrap_or([0; 6]);
+    let (node, id) = cgroup_of(unsafe { bpf_get_current_task() }, &layout);
+    selected(node, id, &layout)
 }
 
 // The daemon fills offsets from this kernel's BTF before attaching. Raw
@@ -105,9 +174,27 @@ fn switch(ctx: &RawTracePointContext, state: Option<u32>) -> Option<()> {
     let next = arg::<2>(ctx);
     let prev_tgid = read::<u32>(prev, tgid)?;
     let next_tgid = read::<u32>(next, tgid)?;
-    let count = filter_count();
-    let keep_prev = listed(count, prev_tgid, prev_tgid);
-    let keep_next = listed(count, next_tgid, next_tgid);
+    let cgroups = CGROUP_LAYOUT.get(0).copied().unwrap_or([0; 6]);
+    let (prev_node, mut prev_cgroup) = cgroup_of(prev, &cgroups);
+    let (next_node, mut next_cgroup) = cgroup_of(next, &cgroups);
+    let (keep_prev, keep_next) = if cgroups[0] == CGROUP_FILTERED {
+        let keep_prev = selected(prev_node, prev_cgroup, &cgroups);
+        let keep_next = selected(next_node, next_cgroup, &cgroups);
+        // An unselected side reads 0 so readers know its history is partial.
+        if !keep_prev {
+            prev_cgroup = 0;
+        }
+        if !keep_next {
+            next_cgroup = 0;
+        }
+        (keep_prev, keep_next)
+    } else {
+        let count = filter_count();
+        (
+            listed(count, prev_tgid, prev_tgid),
+            listed(count, next_tgid, next_tgid),
+        )
+    };
     if !keep_prev && !keep_next {
         return Some(());
     }
@@ -136,13 +223,12 @@ fn switch(ctx: &RawTracePointContext, state: Option<u32>) -> Option<()> {
             0
         },
     };
-    let cgroups = CGROUP_LAYOUT.get(0).copied().unwrap_or([0; 5]);
     let record = ProcessSwitch {
         event,
         prev_tgid,
         next_tgid,
-        prev_cgroup: cgroup_id(prev, &cgroups),
-        next_cgroup: cgroup_id(next, &cgroups),
+        prev_cgroup,
+        next_cgroup,
     };
     if EVENTS.output(&record, 0).is_err() {
         count_drop(DROP_SLOT_SCHED);
@@ -154,11 +240,16 @@ fn switch(ctx: &RawTracePointContext, state: Option<u32>) -> Option<()> {
 pub fn group_wakeup(ctx: RawTracePointContext) -> u32 {
     let task = arg::<0>(&ctx);
     if let Some(&[pid, tgid, ..]) = TASK_LAYOUT.get(0) {
-        if let Some(group) = read(task, tgid) {
-            if passes_filter(group, group) {
-                if let Some(tid) = read(task, pid) {
-                    mark_runnable(tid, unsafe { bpf_ktime_get_ns() });
-                }
+        let cgroups = CGROUP_LAYOUT.get(0).copied().unwrap_or([0; 6]);
+        let wanted = if cgroups[0] == CGROUP_FILTERED {
+            let (node, id) = cgroup_of(task, &cgroups);
+            Some(selected(node, id, &cgroups))
+        } else {
+            read(task, tgid).map(|group| passes_filter(group, group))
+        };
+        if wanted == Some(true) {
+            if let Some(tid) = read(task, pid) {
+                mark_runnable(tid, unsafe { bpf_ktime_get_ns() });
             }
         }
     }

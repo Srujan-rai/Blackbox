@@ -44,6 +44,16 @@ existing field, and a reader that ignores them still computes correct
 totals. A dump without `cgroups_recorded` must not carry cgroup IDs or
 names.
 
+## cgroup-scoped traces
+
+Schema 5 adds a nonempty `filter_cgroups` array, the configured paths, and
+requires `cgroups_recorded`. Only tasks in those cgroups or below have a
+complete switch history. Their side of each switch carries a nonzero
+`prev_cgroup`/`next_cgroup`; the other side carries 0 (omitted), even
+though that task also has a cgroup. Each switch has at least one selected
+side, and `runq_ns` is set only for a selected incoming task. An older
+reader rejects version 5 for the same reason it rejects version 4.
+
 ## Reading `prev_state`
 
 Each event carries the kernel's raw `prev_state` for the outgoing task:

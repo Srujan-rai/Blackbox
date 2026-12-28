@@ -194,34 +194,43 @@ fn handle_client(
             // below can block on a slow client and must not hold the runtime.
             let mut rt = lock_runtime(runtime);
             rt.expire_history();
-            Response::Status(StatusInfo {
-                running: true,
-                pid: Some(std::process::id()),
-                uptime_secs: rt.uptime_secs(),
-                events_recorded: rt.history().len() as u64,
-                switch_span_ns: rt
-                    .history()
-                    .start_ns()
-                    .zip(rt.history().end_ns())
-                    .map(|(start, end)| end.saturating_sub(start)),
-                events_evicted: rt.history().evicted(),
-                // Counted by the BPF program itself (the DROPS map), since
-                // aya's ring buffer API does not expose overflows. Reads 0
-                // with an object built before that map existed.
-                events_dropped_kernel: rt.kernel_drops(),
-                lifecycle_dropped_kernel: rt.lifecycle_kernel_drops(),
-                last_trigger_reason: rt.last_trigger_reason().clone(),
-                last_trigger_time: rt.last_trigger_time(),
-                socket: socket_path.to_string(),
-                dump_dir: rt.config().dump.dir.to_string_lossy().to_string(),
-                config_path: config_path.to_string(),
-                bpf_attached: rt.bpf_attached(),
-                bpf_error: rt.bpf_error().clone(),
-                filter_pids: rt.config().bpf.filter_pids.clone(),
-                filter_tgids: rt.config().bpf.filter_tgids.clone().into_boxed_slice(),
-                runq_measured: rt.runq_measured(),
-                cgroups: rt.config().bpf.cgroups,
-            })
+            Response::Status(
+                StatusInfo {
+                    running: true,
+                    pid: Some(std::process::id()),
+                    uptime_secs: rt.uptime_secs(),
+                    events_recorded: rt.history().len() as u64,
+                    switch_span_ns: rt
+                        .history()
+                        .start_ns()
+                        .zip(rt.history().end_ns())
+                        .map(|(start, end)| end.saturating_sub(start)),
+                    events_evicted: rt.history().evicted(),
+                    // Counted by the BPF program itself (the DROPS map), since
+                    // aya's ring buffer API does not expose overflows. Reads 0
+                    // with an object built before that map existed.
+                    events_dropped_kernel: rt.kernel_drops(),
+                    lifecycle_dropped_kernel: rt.lifecycle_kernel_drops(),
+                    last_trigger_reason: rt.last_trigger_reason().clone(),
+                    last_trigger_time: rt.last_trigger_time(),
+                    socket: socket_path.to_string(),
+                    dump_dir: rt.config().dump.dir.to_string_lossy().to_string(),
+                    config_path: config_path.to_string(),
+                    bpf_attached: rt.bpf_attached(),
+                    bpf_error: rt.bpf_error().clone(),
+                    filter_pids: rt.config().bpf.filter_pids.clone(),
+                    filter_tgids: rt.config().bpf.filter_tgids.clone().into_boxed_slice(),
+                    runq_measured: rt.runq_measured(),
+                    cgroups: rt.config().bpf.records_cgroups(),
+                    cgroup_scope: (!rt.config().bpf.filter_cgroups.is_empty()).then(|| {
+                        Box::new(blackbox_core::ipc::CgroupScope {
+                            paths: rt.config().bpf.filter_cgroups.clone(),
+                            missing: rt.missing_cgroups().to_vec(),
+                        })
+                    }),
+                }
+                .into(),
+            )
         }
         Request::Dump { output } => {
             if !mutating_ok {

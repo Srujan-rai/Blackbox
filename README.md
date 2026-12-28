@@ -68,7 +68,8 @@ longest scheduler delays
   to capture existing and future threads of a process. Reports show CPU
   totals by process and Perfetto groups worker tracks by process ID.
 - **Which service or container.** Set [`cgroups = true`](docs/configuration.md#cgroup-attribution)
-  and the report ranks CPU time and run-queue waits by cgroup v2 path.
+  and the report ranks CPU time and run-queue waits by cgroup v2 path, or
+  record only some services with `filter_cgroups`, restarts included.
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with
   hysteresis (no dump storms), an OOM-kill trigger, an optional run-queue
   latency trigger, or `blackbox dump` on demand.

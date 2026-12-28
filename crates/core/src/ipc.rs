@@ -13,7 +13,7 @@ pub enum Request {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
-    Status(StatusInfo),
+    Status(Box<StatusInfo>),
     Dump(DumpResult),
     Stop(StopResult),
     Error(String),
@@ -67,6 +67,19 @@ pub struct StatusInfo {
     /// Whether each switch records both tasks' cgroups (`[bpf].cgroups`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cgroups: bool,
+    /// `[bpf].filter_cgroups`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_scope: Option<Box<CgroupScope>>,
+}
+
+/// The cgroup filter as the daemon sees it now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CgroupScope {
+    /// The configured paths.
+    pub paths: Vec<String>,
+    /// Those that do not exist right now; recorded once created.
+    #[serde(default)]
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,27 +116,31 @@ mod tests {
         let text = serde_json::to_string(&req).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), req);
 
-        let resp = Response::Status(StatusInfo {
-            running: true,
-            pid: Some(42),
-            uptime_secs: Some(7),
-            events_recorded: 10,
-            switch_span_ns: Some(250_000_000),
-            events_evicted: 3,
-            events_dropped_kernel: 1,
-            lifecycle_dropped_kernel: 2,
-            last_trigger_reason: Some("manual".into()),
-            last_trigger_time: Some(123),
-            socket: "/run/blackbox/blackboxd.sock".into(),
-            dump_dir: "/var/lib/blackbox/dumps".into(),
-            config_path: "/etc/blackbox/config.toml".into(),
-            bpf_attached: true,
-            bpf_error: None,
-            filter_pids: vec![42, 43],
-            filter_tgids: Box::default(),
-            runq_measured: false,
-            cgroups: false,
-        });
+        let resp = Response::Status(
+            StatusInfo {
+                running: true,
+                pid: Some(42),
+                uptime_secs: Some(7),
+                events_recorded: 10,
+                switch_span_ns: Some(250_000_000),
+                events_evicted: 3,
+                events_dropped_kernel: 1,
+                lifecycle_dropped_kernel: 2,
+                last_trigger_reason: Some("manual".into()),
+                last_trigger_time: Some(123),
+                socket: "/run/blackbox/blackboxd.sock".into(),
+                dump_dir: "/var/lib/blackbox/dumps".into(),
+                config_path: "/etc/blackbox/config.toml".into(),
+                bpf_attached: true,
+                bpf_error: None,
+                filter_pids: vec![42, 43],
+                filter_tgids: Box::default(),
+                runq_measured: false,
+                cgroups: false,
+                cgroup_scope: None,
+            }
+            .into(),
+        );
         let text = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<Response>(&text).unwrap() {
             Response::Status(s) => {
@@ -141,11 +158,14 @@ mod tests {
 
     #[test]
     fn degraded_status_round_trips_with_its_reason() {
-        let resp = Response::Status(StatusInfo {
-            bpf_attached: false,
-            bpf_error: Some("no blackbox-bpf.o found".into()),
-            ..StatusInfo::default()
-        });
+        let resp = Response::Status(
+            StatusInfo {
+                bpf_attached: false,
+                bpf_error: Some("no blackbox-bpf.o found".into()),
+                ..StatusInfo::default()
+            }
+            .into(),
+        );
         let text = serde_json::to_string(&resp).unwrap();
         match serde_json::from_str::<Response>(&text).unwrap() {
             Response::Status(s) => {
@@ -160,10 +180,13 @@ mod tests {
     fn status_json_from_an_older_daemon_without_bpf_fields_still_parses() {
         // A new CLI talking to a pre-collection daemon must not fail on the
         // missing keys; it should read as "not attached, no reason given".
-        let mut value = serde_json::to_value(Response::Status(StatusInfo {
-            running: true,
-            ..StatusInfo::default()
-        }))
+        let mut value = serde_json::to_value(Response::Status(
+            StatusInfo {
+                running: true,
+                ..StatusInfo::default()
+            }
+            .into(),
+        ))
         .unwrap();
         let obj = value
             .get_mut("Status")

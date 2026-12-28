@@ -193,6 +193,15 @@ task and the inode number of the cgroup's directory. A failed read records
 0 instead of dropping the switch. IDs become paths only at dump time,
 outside the runtime lock, by walking the cgroup2 mount (`cgroupfs.rs`).
 
+`filter_cgroups` adds `kernfs_node.parent` (`__parent` since Linux 6.15)
+to the layout. A side of a switch is kept when its cgroup or an ancestor is
+in `CGROUP_FILTER`; the answer is cached per cgroup ID in the `CGROUP_KEEP`
+LRU map with the `CGROUP_GEN` generation, since a cgroup's ancestry never
+changes and IDs are not reused. The collector resolves the paths again
+every 0.5 s and, when an ID changed, replaces the map entries and bumps the
+generation, which invalidates every cached answer. The wakeup and
+lifecycle hooks use the same test on the woken or current task.
+
 ### Formatted scheduler records
 
 The tracepoint record itself includes the kernel's 8-byte `trace_entry` common

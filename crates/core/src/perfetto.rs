@@ -90,6 +90,7 @@ fn trace(dump: &Dump, opts: ExportOptions) -> Trace<'_> {
                 "overhead": dump.overhead,
                 "filterPids": dump.filter_pids,
                 "filterTgids": dump.filter_tgids,
+                "filterCgroups": dump.filter_cgroups,
                 "slicesEmitted": slices.len() - dropped,
                 "slicesDroppedForSize": dropped,
             },
@@ -176,7 +177,7 @@ impl Serialize for TraceEvents<'_> {
             if let Some(last) = dump
                 .events
                 .last()
-                .filter(|e| dump.tracks(e.next_pid, e.next_tgid))
+                .filter(|e| dump.tracks(e.next_pid, e.next_tgid, e.next_cgroup))
             {
                 names
                     .entry((last.next_tgid, last.next_pid))

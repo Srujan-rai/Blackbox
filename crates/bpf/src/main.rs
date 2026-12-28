@@ -149,7 +149,10 @@ static GROUP_MODE: Array<u32> = Array::with_max_entries(1, 0);
 
 #[inline(always)]
 fn lifecycle_group(pid: u32, peer: u32) -> Option<u32> {
-    if GROUP_MODE.get(0).copied().unwrap_or(0) != 0 {
+    let mode = GROUP_MODE.get(0).copied().unwrap_or(0);
+    if mode == process::CGROUP_FILTERED {
+        process::current_selected().then_some(0)
+    } else if mode != 0 {
         let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
         passes_filter(tgid, tgid).then_some(tgid)
     } else {

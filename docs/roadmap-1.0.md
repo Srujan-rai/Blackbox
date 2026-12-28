@@ -47,7 +47,7 @@ distribution agrees with `runqlat` within a stated tolerance.
 |---|---|
 | Process (tgid) filter, so all threads of a service are kept | M |
 | Per-cgroup attribution in the report (which container or systemd unit). Done: `[bpf].cgroups`, tested on all four kernels | M |
-| cgroup filter: record only selected cgroups and their descendants | M |
+| cgroup filter: record only selected cgroups and their descendants. Done: `[bpf].filter_cgroups`, follows restarts, tested on all four kernels | M |
 | Full command lines for exec events | S/M |
 
 Done when: two services running the same binary are told apart in a dump,

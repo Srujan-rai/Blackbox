@@ -63,6 +63,31 @@ fn unescape(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// IDs of the configured paths that exist now, and the paths that do not.
+/// A path is relative to the cgroup2 mount; config validation has already
+/// rejected `.`, `..` and the root.
+pub fn resolve(paths: &[String]) -> (Vec<u64>, Vec<String>) {
+    resolve_in(v2_mount().as_deref(), paths)
+}
+
+fn resolve_in(root: Option<&Path>, paths: &[String]) -> (Vec<u64>, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut missing = Vec::new();
+    for path in paths {
+        let found = root.and_then(|root| {
+            let meta = std::fs::symlink_metadata(root.join(path.trim_start_matches('/'))).ok()?;
+            meta.is_dir().then(|| meta.ino())
+        });
+        match found {
+            Some(id) => ids.push(id),
+            None => missing.push(path.clone()),
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    (ids, missing)
+}
+
 /// Names for `ids`, sorted by ID. Every ID is listed; those not found under
 /// the mount (removed, or no cgroup2 mount at all) get `path: None`.
 pub fn names(ids: &[u64]) -> Vec<CgroupName> {
@@ -134,6 +159,21 @@ mod tests {
         assert_eq!(mount_from("1 0 0:1 / / rw - ext4 /dev/sda rw\n"), None);
         assert_eq!(unescape("a\\134b\\012"), "a\\b\n");
         assert_eq!(unescape("trailing\\04"), "trailing\\04");
+    }
+
+    #[test]
+    fn resolve_reports_present_and_missing_paths() {
+        let tmp = std::env::temp_dir().join(format!("bb-cgr-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("a/b")).unwrap();
+        std::fs::write(tmp.join("file"), b"").unwrap();
+        let paths = ["/a/b", "/missing", "/file", "/a/b/"].map(String::from);
+        let (ids, missing) = resolve_in(Some(&tmp), &paths);
+        let expected = std::fs::metadata(tmp.join("a/b")).unwrap().ino();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(ids, vec![expected]);
+        assert_eq!(missing, ["/missing", "/file"]);
+        let (ids, missing) = resolve_in(None, &paths[..1]);
+        assert!(ids.is_empty() && missing == ["/a/b"]);
     }
 
     #[test]

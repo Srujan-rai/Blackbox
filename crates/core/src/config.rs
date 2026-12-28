@@ -67,6 +67,32 @@ pub struct BpfConfig {
     /// four more kernel pointers per switch. Works machine-wide or with
     /// `filter_tgids`, not with `filter_pids`.
     pub cgroups: bool,
+    /// Record only tasks in these cgroup v2 paths or their descendants, such
+    /// as `/system.slice/nginx.service`. Paths are relative to the cgroup2
+    /// mount and re-resolved while running, so a service restart that
+    /// recreates its cgroup is followed. Implies `cgroups`.
+    pub filter_cgroups: Vec<String>,
+}
+
+impl BpfConfig {
+    /// True when switches carry cgroup IDs.
+    pub fn records_cgroups(&self) -> bool {
+        self.cgroups || !self.filter_cgroups.is_empty()
+    }
+}
+
+/// A cgroup path below the root: `/a/b`, no empty, `.` or `..` component.
+/// The root itself is rejected; selecting it would record everything.
+fn valid_cgroup_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    !rest.is_empty()
+        && !path.contains('\0')
+        && rest
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 /// How many pids `[bpf].filter_pids` may list. Mirrors `FILTER_MAX` in the BPF
@@ -494,6 +520,29 @@ impl Config {
                 "choose either bpf.filter_pids or bpf.filter_tgids".into(),
             ));
         }
+        if !self.bpf.filter_cgroups.is_empty() {
+            if !self.bpf.filter_pids.is_empty() || !self.bpf.filter_tgids.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "choose one of bpf.filter_pids, bpf.filter_tgids and bpf.filter_cgroups".into(),
+                ));
+            }
+            if self.bpf.filter_cgroups.len() > MAX_FILTER_PIDS {
+                return Err(ConfigError::Invalid(format!(
+                    "bpf.filter_cgroups accepts up to {MAX_FILTER_PIDS} paths"
+                )));
+            }
+            if let Some(bad) = self
+                .bpf
+                .filter_cgroups
+                .iter()
+                .find(|p| !valid_cgroup_path(p))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "bpf.filter_cgroups entry {bad:?} must be an absolute path below the \
+                     cgroup2 root, like \"/system.slice/nginx.service\", without . or .."
+                )));
+            }
+        }
         // Cgroup recording uses the process hooks, which filter by process.
         if self.bpf.cgroups && !self.bpf.filter_pids.is_empty() {
             return Err(ConfigError::Invalid(
@@ -810,6 +859,26 @@ mod tests {
             assert_eq!(cfg.validate().is_ok(), ok, "{toml}");
             assert!(Config::from_toml(&cfg.to_toml()).unwrap().bpf.cgroups);
         }
+    }
+
+    #[test]
+    fn cgroup_filter_takes_clean_paths_and_excludes_other_filters() {
+        let c = Config::from_toml("[bpf]\nfilter_cgroups = [\"/system.slice/a.service\"]").unwrap();
+        c.validate().unwrap();
+        assert!(c.bpf.records_cgroups() && !c.bpf.cgroups);
+        for bad in ["/", "rel", "/a/../b", "/a//b", "/./a", ""] {
+            let mut cfg = Config::default();
+            cfg.bpf.filter_cgroups = vec![bad.into()];
+            assert!(cfg.validate().is_err(), "{bad:?}");
+        }
+        let mut cfg = c.clone();
+        cfg.bpf.filter_cgroups.push("/x/".into());
+        cfg.validate().unwrap();
+        cfg.bpf.filter_tgids = vec![9];
+        assert!(cfg.validate().is_err());
+        let mut cfg = c;
+        cfg.bpf.filter_cgroups = vec!["/a".into(); MAX_FILTER_PIDS + 1];
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

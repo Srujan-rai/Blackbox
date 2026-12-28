@@ -21,7 +21,7 @@ pub struct TaskLayout {
     pub offsets: [u32; 5],
     pub switch_program: &'static str,
     /// CGROUP_LAYOUT in the BPF crate, when cgroups were requested.
-    pub cgroups: Option<[u32; 5]>,
+    pub cgroups: Option<[u32; 6]>,
 }
 
 /// Byte offset of `ty.field` in this kernel, checking the field's width.
@@ -43,7 +43,9 @@ fn field_offset(btf: &TypeInformation, ty: &str, field: &str, size: usize) -> Re
 }
 
 impl TaskLayout {
-    pub fn load(cgroups: bool) -> Result<Self> {
+    /// `cgroup_mode` is CGROUP_LAYOUT's first word: 0 none, 1 record,
+    /// 2 record and filter.
+    pub fn load(cgroup_mode: u32) -> Result<Self> {
         let bytes = std::fs::read("/sys/kernel/btf/vmlinux")
             .context("reading kernel BTF for process or cgroup recording")?;
         let btf = TypeInformation::new(&Bytes(bytes))
@@ -73,13 +75,17 @@ impl TaskLayout {
         };
         // The default-hierarchy cgroup's kernfs ID, the value
         // bpf_get_current_cgroup_id reports: task->cgroups->dfl_cgrp->kn->id.
-        let cgroups = if cgroups {
+        let cgroups = if cgroup_mode != 0 {
+            // Renamed to __parent when it became RCU-protected (Linux 6.15).
+            let parent = field_offset(&btf, "kernfs_node", "parent", 8)
+                .or_else(|_| field_offset(&btf, "kernfs_node", "__parent", 8))?;
             Some([
-                1,
+                cgroup_mode,
                 offset("cgroups", 8)?,
                 field_offset(&btf, "css_set", "dfl_cgrp", 8)?,
                 field_offset(&btf, "cgroup", "kn", 8)?,
                 field_offset(&btf, "kernfs_node", "id", 8)?,
+                parent,
             ])
         } else {
             None
