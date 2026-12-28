@@ -117,10 +117,10 @@ pub struct JournalStatus {
     /// Flushes that failed; their records are not on disk.
     #[serde(default)]
     pub flushes_failed: u64,
-    /// Frames too large to keep (over the reader's frame limit or half the
-    /// budget); their records are not on disk.
+    /// Records left out because one alone encodes larger than a frame may
+    /// be (a segment, at most); they are not on disk.
     #[serde(default)]
-    pub frames_skipped: u64,
+    pub records_skipped: u64,
     /// The current failure, cleared by the next successful flush.
     #[serde(default)]
     pub error: Option<String>,
