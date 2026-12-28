@@ -60,7 +60,8 @@ fn run(runtime: SharedRuntime, cfg: JournalConfig, header: SegmentHeader) {
         cfg.max_bytes
     );
     let cgroups_recorded = header.cgroups_recorded;
-    let mut writer = JournalWriter::new(cfg.dir.clone(), cfg.max_bytes, cfg.segment_bytes, header);
+    let mut writer = JournalWriter::new(cfg.dir.clone(), cfg.max_bytes, cfg.segment_bytes, header)
+        .with_owner(nix::unistd::geteuid().as_raw());
     lock_runtime(&runtime).set_journal_status(writer.status().clone());
     let mut cursor = JournalCursor::default();
     let mut names = Names::default();

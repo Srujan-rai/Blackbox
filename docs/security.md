@@ -88,7 +88,15 @@ arguments. It is kept as long as the disk budget allows, not just for the
 window, so treat it like the dump directory.
 
 - The daemon creates the directory mode `0700` and refuses one that is a
-  symlink or writable by group or others. Segment files are `0600`.
+  symlink, writable by group or others, or owned by another user, or that
+  sits below a directory anyone can write to without the sticky bit (where
+  another user could swap it). Segment files are `0600`. Operations use
+  paths, not a directory handle, so these checks are what keeps the
+  directory trustworthy; keep it below root-owned directories.
+- No frame is larger than the reader accepts: lifecycle, block I/O and
+  interrupt records are split across frames, and a frame bigger than half
+  the budget is dropped and counted in `status` instead of deleting older
+  history to make room for it.
 - Segments are created with `O_CREAT | O_EXCL`, which fails rather than
   follows a symlink planted at the name. The journal only ever deletes
   regular files named `segment-<16 digits>.bbj` in its own directory, and

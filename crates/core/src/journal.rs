@@ -280,10 +280,13 @@ pub fn encode_batch(batch: &Batch) -> Vec<Vec<u8>> {
                 ..batch.meta.clone()
             };
             if i == 0 {
-                meta.lifecycle.clone_from(&batch.meta.lifecycle);
-                meta.block_io.clone_from(&batch.meta.block_io);
-                meta.irq.clone_from(&batch.meta.irq);
-                meta.block_devices.clone_from(&batch.meta.block_devices);
+                // The first chunk of each; the rest follow in frames of
+                // their own, so no frame grows without bound.
+                let first = extra_chunks(batch).next().unwrap_or_default();
+                meta.lifecycle = first.lifecycle;
+                meta.block_io = first.block_io;
+                meta.irq = first.irq;
+                meta.block_devices = first.block_devices;
             }
             if several {
                 let stacks: std::collections::HashSet<u32> =
@@ -310,19 +313,73 @@ pub fn encode_batch(batch: &Batch) -> Vec<Vec<u8>> {
                 meta.stacks.clone_from(&batch.meta.stacks);
                 meta.cgroups.clone_from(&batch.meta.cgroups);
             }
-            let json = serde_json::to_vec(&meta).expect("batch metadata always serialises");
-            let mut payload = Vec::with_capacity(8 + json.len() + switches.len() * SWITCH_BYTES);
-            payload.extend_from_slice(&(json.len() as u32).to_le_bytes());
-            payload.extend_from_slice(&json);
-            payload.extend_from_slice(&(switches.len() as u32).to_le_bytes());
-            for e in switches {
-                encode_switch(e, &mut payload);
-            }
-            let mut out = Vec::with_capacity(FRAME_HEADER + 1 + payload.len());
-            push_frame(KIND_BATCH, &payload, &mut out);
-            out
+            batch_frame(&meta, switches)
         })
+        .chain(extra_chunks(batch).skip(1).map(|extra| {
+            let meta = BatchMeta {
+                stacks: Vec::new(),
+                cgroups: Vec::new(),
+                ..extra
+            };
+            batch_frame(&meta, &[])
+        }))
         .collect()
+}
+
+/// Lifecycle, block I/O and interrupt records per frame. An exec with its
+/// arguments is under 1 KiB of JSON, a block request under 200 bytes, and an
+/// interrupt sample under 300 bytes per CPU, so a frame stays a few MiB.
+const LIFECYCLE_PER_FRAME: usize = 4096;
+const BLOCK_IO_PER_FRAME: usize = 16_384;
+const IRQ_SAMPLES_PER_FRAME: usize = 16;
+
+/// The batch's lifecycle, block I/O and interrupt records in bounded
+/// chunks, each with the rest of the batch's metadata (clocks, counters) and
+/// the device names its block requests use. Always at least one chunk.
+fn extra_chunks(batch: &Batch) -> impl Iterator<Item = BatchMeta> + '_ {
+    let m = &batch.meta;
+    let frames = [
+        m.lifecycle.len().div_ceil(LIFECYCLE_PER_FRAME),
+        m.block_io.len().div_ceil(BLOCK_IO_PER_FRAME),
+        m.irq.len().div_ceil(IRQ_SAMPLES_PER_FRAME),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0)
+    .max(1);
+    (0..frames).map(move |i| {
+        let part = |n: usize, per: usize| (i * per).min(n)..((i + 1) * per).min(n);
+        let block_io = m.block_io[part(m.block_io.len(), BLOCK_IO_PER_FRAME)].to_vec();
+        let devs: std::collections::HashSet<u32> = block_io.iter().map(|e| e.dev).collect();
+        BatchMeta {
+            lifecycle: m.lifecycle[part(m.lifecycle.len(), LIFECYCLE_PER_FRAME)].to_vec(),
+            irq: m.irq[part(m.irq.len(), IRQ_SAMPLES_PER_FRAME)].to_vec(),
+            block_devices: m
+                .block_devices
+                .iter()
+                .filter(|d| devs.contains(&d.dev))
+                .cloned()
+                .collect(),
+            block_io,
+            stacks: Vec::new(),
+            cgroups: Vec::new(),
+            ..m.clone()
+        }
+    })
+}
+
+fn batch_frame(meta: &BatchMeta, switches: &[SchedSwitch]) -> Vec<u8> {
+    let json = serde_json::to_vec(meta).expect("batch metadata always serialises");
+    let mut payload = Vec::with_capacity(8 + json.len() + switches.len() * SWITCH_BYTES);
+    payload.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&json);
+    payload.extend_from_slice(&(switches.len() as u32).to_le_bytes());
+    for e in switches {
+        encode_switch(e, &mut payload);
+    }
+    let mut out = Vec::with_capacity(FRAME_HEADER + 1 + payload.len());
+    push_frame(KIND_BATCH, &payload, &mut out);
+    out
 }
 
 fn decode_batch(payload: &[u8]) -> Option<Batch> {
@@ -545,6 +602,41 @@ pub fn create_segment_file(path: &Path) -> io::Result<Box<dyn SegmentSink>> {
 /// directory, or writable by group or others, since the journal deletes
 /// files in it.
 pub fn prepare_dir(dir: &Path) -> io::Result<()> {
+    prepare_dir_owned(dir, None)
+}
+
+/// [`prepare_dir`], also requiring the directory to belong to `owner` (the
+/// daemon's effective uid) when given, and no ancestor to be writable by
+/// others unless it is sticky (like `/tmp`): otherwise another user could
+/// swap the directory between checks and steer the journal elsewhere.
+pub fn prepare_dir_owned(dir: &Path, owner: Option<u32>) -> io::Result<()> {
+    for ancestor in dir.ancestors().skip(1) {
+        let Ok(meta) = fs::symlink_metadata(ancestor) else {
+            continue; // created below with normal permissions
+        };
+        if meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0 {
+            return Err(io::Error::other(format!(
+                "{} is writable by everyone; refusing to keep the journal below it",
+                ancestor.display()
+            )));
+        }
+    }
+    let checked = prepare_dir_unowned(dir)?;
+    if let (Some(owner), Some(found)) = (owner, checked) {
+        if found != owner {
+            return Err(io::Error::other(format!(
+                "{} belongs to uid {found}, not to this daemon (uid {owner}); \
+                 refusing to use it as the journal directory",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The checks that need no owner; returns the existing directory's owner,
+/// or `None` when it was just created by this process.
+fn prepare_dir_unowned(dir: &Path) -> io::Result<Option<u32>> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::other(format!(
             "{} is a symlink; refusing to use it as the journal directory",
@@ -559,12 +651,13 @@ pub fn prepare_dir(dir: &Path) -> io::Result<()> {
              (chmod 700 it)",
             dir.display()
         ))),
-        Ok(_) => Ok(()),
+        Ok(meta) => Ok(Some(meta.uid())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = dir.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::DirBuilder::new().mode(DIR_MODE).create(dir)
+            fs::DirBuilder::new().mode(DIR_MODE).create(dir)?;
+            Ok(None)
         }
         Err(e) => Err(e),
     }
@@ -614,6 +707,8 @@ pub struct JournalWriter {
     ready: bool,
     opener: Opener,
     status: JournalStatus,
+    /// Required owner of the directory, see [`prepare_dir_owned`].
+    owner: Option<u32>,
 }
 
 impl JournalWriter {
@@ -636,7 +731,14 @@ impl JournalWriter {
             ready: false,
             opener: Box::new(create_segment_file),
             status,
+            owner: None,
         }
+    }
+
+    /// Require the directory to belong to `uid` (the daemon's effective uid).
+    pub fn with_owner(mut self, uid: u32) -> Self {
+        self.owner = Some(uid);
+        self
     }
 
     /// Replace how segment files are created (fault injection in tests).
@@ -671,7 +773,7 @@ impl JournalWriter {
         if self.ready {
             return Ok(());
         }
-        prepare_dir(&self.dir)?;
+        prepare_dir_owned(&self.dir, self.owner)?;
         let found = list_segments(&self.dir)?;
         self.next_seq = self
             .next_seq
@@ -738,6 +840,13 @@ impl JournalWriter {
         self.ensure_ready()?;
         for frame in frames {
             let n = frame.len() as u64;
+            // A frame the reader would reject, or one that would need most
+            // of the budget, is dropped and counted rather than written:
+            // making room for it would delete the history it should join.
+            if frame.len() > MAX_FRAME_BYTES || n > self.max_bytes / 2 {
+                self.status.frames_skipped += 1;
+                continue;
+            }
             if self
                 .current
                 .as_ref()
@@ -1502,6 +1611,60 @@ mod tests {
         let _ = fs::remove_file(&link);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn many_lifecycle_and_irq_records_spread_over_bounded_frames() {
+        let mut b = batch(0, 10);
+        let one = b.meta.lifecycle[0].clone();
+        b.meta.lifecycle = vec![one; LIFECYCLE_PER_FRAME * 2 + 1];
+        b.meta.irq = vec![IrqSample::default(); IRQ_SAMPLES_PER_FRAME + 1];
+        let frames = encode_batch(&b);
+        assert_eq!(frames.len(), 3, "switches + first chunk, then two more");
+        let seg = decode_segment(&segment("boot-a", &[b])).unwrap();
+        let lifecycle: usize = seg.batches.iter().map(|b| b.meta.lifecycle.len()).sum();
+        let irq: usize = seg.batches.iter().map(|b| b.meta.irq.len()).sum();
+        let switches: usize = seg.batches.iter().map(|b| b.switches.len()).sum();
+        assert_eq!(
+            (lifecycle, irq, switches),
+            (LIFECYCLE_PER_FRAME * 2 + 1, IRQ_SAMPLES_PER_FRAME + 1, 10)
+        );
+        assert!(seg
+            .batches
+            .iter()
+            .all(|b| b.meta.lifecycle.len() <= LIFECYCLE_PER_FRAME));
+    }
+
+    #[test]
+    fn a_frame_too_large_for_the_budget_is_skipped_not_made_room_for() {
+        let dir = tmpdir("oversized");
+        let mut w = writer(&dir, 256 << 10, 64 << 10);
+        assert!(matches!(w.append(&batch(0, 10)), Flush::Written));
+        let before = w.status().bytes;
+        // About 184 KiB of switches in one frame: over half the budget.
+        assert!(matches!(w.append(&batch(100, 2_000)), Flush::Written));
+        assert_eq!(w.status().frames_skipped, 1);
+        assert_eq!(w.status().bytes, before, "nothing deleted to make room");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_directory_must_belong_to_the_daemon_and_sit_below_safe_parents() {
+        let dir = tmpdir("owner");
+        prepare_dir_owned(&dir, None).unwrap();
+        // Created by this process, so it carries our uid.
+        let mine = fs::metadata(&dir).unwrap().uid();
+        prepare_dir_owned(&dir, Some(mine)).unwrap();
+        assert!(prepare_dir_owned(&dir, Some(mine.wrapping_add(1))).is_err());
+        // A parent anyone can write to, without the sticky bit.
+        let open = tmpdir("open-parent");
+        fs::create_dir_all(&open).unwrap();
+        fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
+        assert!(prepare_dir_owned(&open.join("journal"), None).is_err());
+        fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o1777)).unwrap();
+        prepare_dir_owned(&open.join("journal"), Some(mine)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&open);
     }
 
     #[test]

@@ -368,6 +368,12 @@ fn print_journal(info: &StatusInfo) {
     if let Some(err) = &j.error {
         println!("  FAILING         {err}");
     }
+    if j.frames_skipped > 0 {
+        println!(
+            "  skipped frames  {} too large to keep (their records are not on disk)",
+            j.frames_skipped
+        );
+    }
     if j.flushes_failed > 0 {
         println!(
             "  failed flushes  {} (their records are not on disk)",
@@ -435,8 +441,9 @@ fn list_journal(dir: &Path) -> Result<()> {
                 println!(
                     "{name}  {} bytes  boot {}  run {}  {} records in {} batches{}{}{}",
                     s.bytes,
-                    h.host.boot_id,
-                    h.run_id,
+                    // From files on disk: escape like any other text.
+                    blackbox_core::event::printable(&h.host.boot_id),
+                    blackbox_core::event::printable(&h.run_id),
                     s.records,
                     s.batches,
                     s.last_unix_ns
