@@ -1,0 +1,145 @@
+{
+ "schema_version": 3,
+ "generated_unix_ns": 1700000000000000000,
+ "clock_offset_ns": 1699999999999999000,
+ "trigger": {
+  "reason": "recovered",
+  "detail": "seed"
+ },
+ "window": {
+  "start_monotonic_ns": 100,
+  "end_monotonic_ns": 300,
+  "start_unix_ns": 1699999999999999100,
+  "end_unix_ns": 1699999999999999300,
+  "span_ns": 200,
+  "truncated": false
+ },
+ "host": {
+  "hostname": "h",
+  "kernel": "k",
+  "boot_id": "b",
+  "uptime_ns": 1000
+ },
+ "overhead": {
+  "events_recorded": 3,
+  "events_evicted": 0,
+  "events_dropped_kernel": 0,
+  "lifecycle_recorded": 1,
+  "lifecycle_evicted": 0,
+  "lifecycle_dropped_kernel": 0,
+  "block_io_recorded": 1
+ },
+ "events": [
+  {
+   "ts_ns": 100,
+   "cpu": 0,
+   "prev_pid": 10,
+   "prev_comm": "one",
+   "prev_state": 1,
+   "next_pid": 11,
+   "next_comm": "two",
+   "runq_ns": 7,
+   "prev_cgroup": 7,
+   "next_cgroup": 7,
+   "prev_stack": 1
+  },
+  {
+   "ts_ns": 150,
+   "cpu": 0,
+   "prev_pid": 11,
+   "prev_comm": "one",
+   "prev_state": 256,
+   "next_pid": 10,
+   "next_comm": "two",
+   "runq_ns": 7,
+   "prev_cgroup": 7,
+   "next_cgroup": 7
+  },
+  {
+   "ts_ns": 300,
+   "cpu": 0,
+   "prev_pid": 10,
+   "prev_comm": "one",
+   "prev_state": 0,
+   "next_pid": 0,
+   "next_comm": "two",
+   "runq_ns": 7,
+   "prev_cgroup": 7
+  }
+ ],
+ "lifecycle": [
+  {
+   "ts_ns": 100,
+   "kind": "fork",
+   "pid": 10,
+   "peer_pid": 11,
+   "value": 0,
+   "comm": "one",
+   "name": "two"
+  }
+ ],
+ "runq_measured": true,
+ "cgroups_recorded": true,
+ "cgroups": [
+  {
+   "id": 7,
+   "path": "/a"
+  }
+ ],
+ "irq_recorded": true,
+ "irq": [
+  {
+   "ts_ns": 250,
+   "interval_ns": 250,
+   "cpus": [
+    {
+     "cpu": 0,
+     "hardirq_ns": 3,
+     "softirq_ns": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1
+     ]
+    }
+   ]
+  }
+ ],
+ "block_io_recorded": true,
+ "block_io": [
+  {
+   "ts_ns": 200,
+   "latency_ns": 50,
+   "dev": 8388608,
+   "sector": 1,
+   "nr_sector": 8,
+   "rwbs": "WS"
+  }
+ ],
+ "block_devices": [
+  {
+   "dev": 8388608,
+   "name": "sda"
+  }
+ ],
+ "stacks_recorded": true,
+ "stacks": [
+  {
+   "id": 1,
+   "frames": [
+    "schedule+0x1",
+    "do_sys_poll+0x2"
+   ]
+  }
+ ],
+ "filter_pids": [
+  10,
+  11
+ ]
+}
