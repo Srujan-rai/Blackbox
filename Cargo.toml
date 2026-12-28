@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/cli", "crates/daemon", "crates/bench"]
 # The BPF crate targets bpfel-unknown-none with a different dependency graph
 # and must be built outside the host workspace.
-exclude = ["crates/bpf"]
+exclude = ["crates/bpf", "fuzz"]
 
 [workspace.package]
 version = "0.3.0"

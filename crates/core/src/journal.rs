@@ -1379,7 +1379,9 @@ pub fn rebuild(
     if last.uptime_ns != 0 {
         host.uptime_ns = last.uptime_ns;
     }
-    let clock_offset_ns = last.unix_ns as i64 - last.mono_ns as i64;
+    // Both clocks come from the file: clamp rather than overflow.
+    let clock_offset_ns = (i128::from(last.unix_ns) - i128::from(last.mono_ns))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
     let dump_events: Vec<DumpEvent> = events.iter().map(DumpEvent::from).collect();
     let mut dump = Dump::new(
         TriggerInfo {
@@ -1530,6 +1532,33 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32_update(crc32(b"1234"), b"56789"), 0xCBF4_3926);
+    }
+
+    /// Found by fuzzing: clocks from a hostile segment overflowed the
+    /// clock offset subtraction.
+    #[test]
+    fn rebuild_clamps_a_hostile_clock_offset() {
+        let mut b = batch(10, 2);
+        b.meta.unix_ns = 0;
+        b.meta.mono_ns = u64::MAX;
+        let dump = rebuild(&header("b"), vec![b], &BTreeMap::new(), true, "x".into()).unwrap();
+        assert_eq!(dump.clock_offset_ns, i64::MIN);
+        let mut b = batch(10, 2);
+        b.meta.unix_ns = u64::MAX;
+        b.meta.mono_ns = 0;
+        let dump = rebuild(&header("b"), vec![b], &BTreeMap::new(), true, "x".into()).unwrap();
+        assert_eq!(dump.clock_offset_ns, i64::MAX);
+        // These two used to overflow `i64` subtraction and panic.
+        let mut b = batch(10, 2);
+        b.meta.unix_ns = i64::MAX as u64;
+        b.meta.mono_ns = 1 << 63;
+        let dump = rebuild(&header("b"), vec![b], &BTreeMap::new(), true, "x".into()).unwrap();
+        assert_eq!(dump.clock_offset_ns, -1);
+        let mut b = batch(10, 2);
+        b.meta.unix_ns = 1 << 63;
+        b.meta.mono_ns = i64::MAX as u64;
+        let dump = rebuild(&header("b"), vec![b], &BTreeMap::new(), true, "x".into()).unwrap();
+        assert_eq!(dump.clock_offset_ns, 1);
     }
 
     #[test]

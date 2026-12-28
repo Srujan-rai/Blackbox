@@ -32,11 +32,11 @@ pub struct IrqCpu {
 
 impl IrqCpu {
     pub fn softirq_total(&self) -> u64 {
-        self.softirq_ns.iter().sum()
+        crate::dump::sum_ns(self.softirq_ns)
     }
 
     pub fn total(&self) -> u64 {
-        self.hardirq_ns + self.softirq_total()
+        self.hardirq_ns.saturating_add(self.softirq_total())
     }
 
     /// The vector with the most time, if any had time.

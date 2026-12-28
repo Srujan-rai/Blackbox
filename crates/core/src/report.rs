@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::dump::Dump;
+use crate::dump::{add_ns, sum_ns, Dump};
 use crate::oncpu::{OnCpuSlice, TaskGap};
 
 /// How much detail to print.
@@ -224,7 +224,7 @@ fn process_totals(out: &mut String, slices: &[OnCpuSlice]) {
     rule(out, "CPU by process");
     let mut totals = std::collections::BTreeMap::<u32, u64>::new();
     for slice in slices {
-        *totals.entry(slice.tgid).or_default() += slice.duration_ns();
+        add_ns(totals.entry(slice.tgid).or_default(), slice.duration_ns());
     }
     if totals.is_empty() {
         out.push_str("  no on-cpu activity recorded\n");
@@ -239,12 +239,13 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, f
     rule(out, "top cpu consumers");
     // A filtered recording only observes time for the selected tasks.
     // Otherwise include idle in the denominator and report it separately.
-    let capacity_ns: u64 = slices.iter().map(OnCpuSlice::duration_ns).sum();
-    let idle_ns: u64 = slices
-        .iter()
-        .filter(|s| s.is_idle())
-        .map(OnCpuSlice::duration_ns)
-        .sum();
+    let capacity_ns = sum_ns(slices.iter().map(OnCpuSlice::duration_ns));
+    let idle_ns = sum_ns(
+        slices
+            .iter()
+            .filter(|s| s.is_idle())
+            .map(OnCpuSlice::duration_ns),
+    );
     let pct_of = |ns: u64| {
         if capacity_ns == 0 {
             0.0
@@ -256,7 +257,7 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, f
     let mut totals: HashMap<(u32, u32), (&str, u64)> = HashMap::new();
     for s in slices.iter().filter(|s| !s.is_idle()) {
         let e = totals.entry((s.tgid, s.pid)).or_insert((&s.comm, 0));
-        e.1 += s.duration_ns();
+        add_ns(&mut e.1, s.duration_ns());
     }
     let mut rows: Vec<_> = totals
         .into_iter()
@@ -305,7 +306,10 @@ fn cgroup_table(out: &mut String, dump: &Dump, slices: &[OnCpuSlice], opts: Repo
     }
     let mut rows: HashMap<u64, Row> = HashMap::new();
     for s in slices.iter().filter(|s| !s.is_idle()) {
-        rows.entry(s.cgroup).or_default().cpu_ns += s.duration_ns();
+        add_ns(
+            &mut rows.entry(s.cgroup).or_default().cpu_ns,
+            s.duration_ns(),
+        );
     }
     if dump.runq_measured {
         for e in &dump.events {
@@ -318,7 +322,7 @@ fn cgroup_table(out: &mut String, dump: &Dump, slices: &[OnCpuSlice], opts: Repo
             }
         }
     }
-    let busy: u64 = rows.values().map(|r| r.cpu_ns).sum();
+    let busy = sum_ns(rows.values().map(|r| r.cpu_ns));
     if busy == 0 && rows.values().all(|r| r.waits.is_empty()) {
         out.push_str("  no on-cpu activity recorded\n\n");
         return;
@@ -389,7 +393,7 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
             0u64,
             0u64,
         ));
-        t.1 += w;
+        add_ns(&mut t.1, w);
         t.2 += 1;
         t.3 = t.3.max(w);
     }
@@ -494,9 +498,12 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
         if let Some(stack) = previous.map(|e| e.prev_stack).filter(|&s| s != 0) {
             if !gap.runnable {
                 let row = by_stack.entry(stack).or_default();
-                row.0 += gap.duration_ns();
+                add_ns(&mut row.0, gap.duration_ns());
                 row.1 += 1;
-                *row.2.entry((gap.tgid, gap.pid, gap.comm)).or_default() += gap.duration_ns();
+                add_ns(
+                    row.2.entry((gap.tgid, gap.pid, gap.comm)).or_default(),
+                    gap.duration_ns(),
+                );
             }
         }
         if gap.runnable {
@@ -508,9 +515,9 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
                     comm: gap.comm,
                     ..Default::default()
                 });
-            row.total_ns += gap.duration_ns();
+            add_ns(&mut row.total_ns, gap.duration_ns());
             if state == Some(crate::event::TASK_UNINTERRUPTIBLE) {
-                row.uninterruptible_ns += gap.duration_ns();
+                add_ns(&mut row.uninterruptible_ns, gap.duration_ns());
             }
         }
     }
@@ -582,16 +589,16 @@ fn irq_table(out: &mut String, dump: &Dump, opts: ReportOptions) {
         peak_ts: u64,
     }
     rule(out, "interrupt time");
-    let span: u64 = dump.irq.iter().map(|s| s.interval_ns).sum();
+    let span = sum_ns(dump.irq.iter().map(|s| s.interval_ns));
     out.push_str("  share of each cpu spent in device interrupt handlers and softirqs\n\n");
     let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
     for sample in &dump.irq {
         for c in &sample.cpus {
             let row = rows.entry(c.cpu).or_default();
             row.total.cpu = c.cpu;
-            row.total.hardirq_ns += c.hardirq_ns;
+            add_ns(&mut row.total.hardirq_ns, c.hardirq_ns);
             for (sum, ns) in row.total.softirq_ns.iter_mut().zip(c.softirq_ns) {
-                *sum += ns;
+                add_ns(sum, ns);
             }
             let share = c.total() as f64 / sample.interval_ns as f64;
             if share > row.peak {
@@ -643,7 +650,7 @@ fn block_io_table(out: &mut String, dump: &Dump) {
             .entry((dump.block_device_name(io.dev), io.op()))
             .or_default();
         row.0.push(io.latency_ns);
-        row.1 += io.bytes();
+        add_ns(&mut row.1, io.bytes());
         row.2 += u64::from(io.error != 0);
     }
     if rows.is_empty() {
@@ -741,9 +748,9 @@ fn per_cpu_table(out: &mut String, slices: &[OnCpuSlice], filtered: bool) {
     let mut per: HashMap<u32, (u64, u64)> = HashMap::new();
     for s in slices {
         let e = per.entry(s.cpu).or_default();
-        e.1 += s.duration_ns();
+        add_ns(&mut e.1, s.duration_ns());
         if !s.is_idle() {
-            e.0 += s.duration_ns();
+            add_ns(&mut e.0, s.duration_ns());
         }
     }
     let mut rows: Vec<(u32, (u64, u64))> = per.into_iter().collect();
@@ -888,7 +895,7 @@ pub fn now_unix_ns() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dump::{DumpEvent, OverheadInfo, TriggerInfo};
 
@@ -928,6 +935,62 @@ mod tests {
             1_700_000_000_000_000_000,
             false,
         )
+    }
+
+    /// Found by fuzzing: a valid file whose durations, interrupt counters
+    /// or byte counts sum past `u64::MAX` overflowed the report's totals.
+    pub(crate) fn huge() -> Dump {
+        let mut d = dump(
+            vec![
+                ev(0, 0, 0, 1, 0),
+                ev(0, 1, 0, 1, 0),
+                ev(0, 2, 0, 2, 0),
+                ev(u64::MAX - 1, 2, 2, 0, 1),
+            ],
+            u64::MAX,
+        );
+        d.clock_offset_ns = i64::MAX;
+        d.irq_recorded = true;
+        let cpu = crate::irq::IrqCpu {
+            cpu: 0,
+            hardirq_ns: u64::MAX,
+            softirq_ns: [u64::MAX; 10],
+        };
+        d.irq = vec![
+            crate::irq::IrqSample {
+                ts_ns: 1,
+                interval_ns: u64::MAX,
+                cpus: vec![cpu.clone()],
+            },
+            crate::irq::IrqSample {
+                ts_ns: 2,
+                interval_ns: u64::MAX,
+                cpus: vec![cpu],
+            },
+        ];
+        d.block_io_recorded = true;
+        let io = crate::blockio::BlockIoEvent {
+            ts_ns: 1,
+            latency_ns: u64::MAX,
+            dev: 1,
+            sector: u64::MAX,
+            nr_sector: u32::MAX,
+            error: -5,
+            rwbs: *b"W\0\0\0\0\0\0\0",
+        };
+        d.block_io = vec![io; 3];
+        d.validate().unwrap();
+        d
+    }
+
+    #[test]
+    fn hostile_totals_saturate_instead_of_panicking() {
+        let d = huge();
+        for per_cpu in [false, true] {
+            let r = render_report_with(&d, ReportOptions { top: 10, per_cpu });
+            assert!(r.contains("interrupt time"), "{r}");
+        }
+        crate::perfetto::to_chrome_json(&d).unwrap();
     }
 
     /// task1 hogs CPU 0 for 9s then is preempted while still runnable;

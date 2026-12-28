@@ -24,6 +24,38 @@ the CPU, lifecycle and runnable slices as each schema added support.
 Schema v1 predates the first published release. The v2 and v3 fixtures
 came from published binaries.
 
+## Fuzzing
+
+The parsers that read files and socket input have
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets in `fuzz/`.
+That directory is its own workspace and needs nightly Rust, so the stable
+build above never compiles it.
+
+| Target | Input |
+|---|---|
+| `dump_json` | A dump file as `blackbox report` loads it: parse, `validate`, both text layouts, Perfetto, diff against itself, write and reload |
+| `dump_render` | A dump built from structured input and shaped to pass `validate`, so most runs reach the renderers |
+| `dump_diff` | Two such dumps through `blackbox diff`, both ways |
+| `ipc` | A request line as the daemon frames it (first line, under 8 KiB, UTF-8) and a reply as the CLI reads it; both must round-trip |
+| `journal_segment` | A journal segment, raw or assembled from frames with correct CRCs, decoded and rebuilt into a dump as `blackbox recover` does |
+| `wire_records` | Ring buffer records of every size the collector accepts (switch 64, 72, 88 and 288 bytes, lifecycle 64 and 320, block I/O 48) and `/proc/kallsyms` text |
+
+```sh
+cargo install cargo-fuzz --locked
+cd fuzz
+cargo +nightly fuzz list
+mkdir -p corpus/dump_json
+cargo +nightly fuzz run dump_json corpus/dump_json seeds/dump_json -- -max_total_time=120
+```
+
+The first directory collects new inputs and stays untracked. `seeds/` holds
+small starting inputs: the historical fixtures and a segment and dump that
+use every optional source. A failure leaves the input in
+`artifacts/<target>/`. Replay it with `cargo +nightly fuzz run <target>
+<file>`, fix the decoder, and add the case as a unit test in the crate.
+A panic on hostile input is a bug. The CI `fuzz` job builds every target
+and runs each for 30 seconds.
+
 ## Live kernel matrix
 
 On a Debian or Ubuntu x86_64 host, install `qemu-system-x86`,
