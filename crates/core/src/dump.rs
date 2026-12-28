@@ -674,6 +674,8 @@ mod tests {
             value: 0,
             comm: "worker".into(),
             name: "worker".into(),
+            argv: Vec::new(),
+            argv_truncated: false,
         });
         assert!(d.validate().is_err());
         d.lifecycle[0].tgid = 0;
@@ -704,6 +706,8 @@ mod tests {
             value: 0,
             comm: "parent".into(),
             name: "child".into(),
+            argv: Vec::new(),
+            argv_truncated: false,
         });
         assert!(d.gaps().is_empty());
     }
@@ -824,6 +828,8 @@ mod tests {
                 value: 0,
                 comm: "bash".into(),
                 name: "/usr/bin/psql".into(),
+                argv: Vec::new(),
+                argv_truncated: false,
             },
             LifecycleEvent {
                 tgid: 0,
@@ -834,6 +840,8 @@ mod tests {
                 value: 0,
                 comm: "psql".into(),
                 name: String::new(),
+                argv: Vec::new(),
+                argv_truncated: false,
             },
         ];
         assert_eq!(d.validate(), Ok(()));

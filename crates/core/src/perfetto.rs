@@ -268,7 +268,16 @@ impl Serialize for TraceEvents<'_> {
                 ),
                 crate::lifecycle::LifecycleKind::Exec => (
                     format!("exec: {}", ev.name),
-                    json!({ "old_pid": ev.peer_pid, "path": ev.name }),
+                    if ev.argv.is_empty() {
+                        json!({ "old_pid": ev.peer_pid, "path": ev.name })
+                    } else {
+                        json!({
+                            "old_pid": ev.peer_pid,
+                            "path": ev.name,
+                            "argv": ev.argv,
+                            "argv_truncated": ev.argv_truncated,
+                        })
+                    },
                 ),
                 crate::lifecycle::LifecycleKind::Exit => (
                     format!("exit: {} (pid {})", ev.comm, ev.pid),
@@ -588,6 +597,8 @@ mod tests {
             value: 120,
             comm: "worker".into(),
             name: String::new(),
+            argv: Vec::new(),
+            argv_truncated: false,
         }];
         let v = parse(&to_chrome_json(&d).unwrap());
         let instants: Vec<&Value> = v["traceEvents"]

@@ -72,6 +72,10 @@ pub struct BpfConfig {
     /// mount and re-resolved while running, so a service restart that
     /// recreates its cgroup is followed. Implies `cgroups`.
     pub filter_cgroups: Vec<String>,
+    /// Record each exec's arguments (up to 248 bytes) in the dump. Off by
+    /// default: command lines can carry passwords or tokens, and dumps keep
+    /// them. Works with every filter.
+    pub cmdlines: bool,
 }
 
 impl BpfConfig {
@@ -850,6 +854,9 @@ mod tests {
     #[test]
     fn cgroups_are_off_by_default_and_exclude_thread_filters() {
         assert!(!Config::default().bpf.cgroups);
+        assert!(!Config::default().bpf.cmdlines, "command lines are opt-in");
+        let c = Config::from_toml("[bpf]\ncmdlines = true\nfilter_pids = [3]").unwrap();
+        assert!(c.validate().is_ok() && c.bpf.cmdlines);
         for (toml, ok) in [
             ("cgroups = true", true),
             ("cgroups = true\nfilter_tgids = [19]", true),

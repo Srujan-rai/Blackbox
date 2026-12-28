@@ -70,6 +70,8 @@ longest scheduler delays
 - **Which service or container.** Set [`cgroups = true`](docs/configuration.md#cgroup-attribution)
   and the report ranks CPU time and run-queue waits by cgroup v2 path, or
   record only some services with `filter_cgroups`, restarts included.
+- **Command lines, if you want them.** `cmdlines = true` keeps each exec's
+  arguments (opt-in, since arguments can hold secrets).
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with
   hysteresis (no dump storms), an OOM-kill trigger, an optional run-queue
   latency trigger, or `blackbox dump` on demand.

@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox_core::event::{SchedSwitch, RUNQ_UNKNOWN};
-use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRecord};
+use blackbox_core::lifecycle::LifecycleEvent;
 use blackbox_core::oom;
 use blackbox_core::psi;
 use nix::errno::Errno;
@@ -163,7 +163,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         mut lifecycle,
         drops,
         runq,
-    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids, mode) {
+    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids, mode, cfg.cmdlines) {
         Ok(loaded) => loaded,
         Err(err) => {
             let reason = describe_failure(&err, &object);
@@ -342,7 +342,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         for _ in 0..MAX_BATCH {
             let Some(item) = lifecycle.next() else { break };
             lifecycle_read += 1;
-            match LifecycleRecord::from_bytes(&item).and_then(|r| LifecycleEvent::from_record(&r)) {
+            match blackbox_core::lifecycle::decode_lifecycle(&item) {
                 Some(mut event) => {
                     // Older objects used these bytes as padding, and only a
                     // process filter gives the group meaning.

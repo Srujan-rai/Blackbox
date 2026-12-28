@@ -4,7 +4,7 @@
 
 use super::*;
 use aya_ebpf::helpers::bpf_probe_read_kernel;
-use aya_ebpf::helpers::gen::bpf_get_current_task;
+use aya_ebpf::helpers::gen::{bpf_get_current_task, bpf_probe_read_user};
 use aya_ebpf::macros::raw_tracepoint;
 use aya_ebpf::maps::HashMap;
 use aya_ebpf::programs::RawTracePointContext;
@@ -105,6 +105,69 @@ fn selected(node: u64, id: u64, layout: &[u32; 6]) -> bool {
     }
     let _ = CGROUP_KEEP.insert(&id, &(generation << 1 | keep as u64), 0);
     keep
+}
+
+/// Set by the daemon only when `[bpf].cmdlines` is on: `[1, task.mm,
+/// mm_struct.arg_start, mm_struct.arg_end]` from this kernel's BTF.
+#[map]
+static CMDLINE_LAYOUT: Array<[u32; 4]> = Array::with_max_entries(1, 0);
+
+/// Argument bytes copied per exec. Longer command lines are cut and flagged.
+const ARGS_LEN: usize = 248;
+
+/// An exec event followed by the new program's arguments. Mirrors
+/// blackbox_core::lifecycle::ExecArgsRecord.
+#[repr(C)]
+struct ExecArgs {
+    event: Lifecycle,
+    /// Bytes of `args` filled: NUL-separated arguments.
+    args_len: u32,
+    /// 1 when the arguments were longer than `args`.
+    truncated: u32,
+    args: [u8; ARGS_LEN],
+}
+
+const _: () = assert!(core::mem::size_of::<ExecArgs>() == 320);
+
+/// Publish `event` with the current task's arguments, when enabled.
+/// Returns false when disabled, so the caller emits the plain record.
+///
+/// The exec tracepoint fires after the new image is set up, so
+/// `mm->arg_start..arg_end` holds the new argv. Only that range is read:
+/// the environment follows it in memory and must never be copied.
+#[inline(always)]
+pub(crate) fn emit_exec_args(event: &Lifecycle) -> bool {
+    let Some(&[1, mm_off, start_off, end_off]) = CMDLINE_LAYOUT.get(0) else {
+        return false;
+    };
+    let Some(mut entry) = LIFECYCLE.reserve::<ExecArgs>(0) else {
+        count_drop(DROP_SLOT_LIFECYCLE);
+        return true;
+    };
+    let record = entry.as_mut_ptr();
+    let task = unsafe { bpf_get_current_task() };
+    let range = read::<u64>(task, mm_off).and_then(|mm| {
+        Some((read::<u64>(mm, start_off)?, read::<u64>(mm, end_off)?))
+    });
+    let (start, len) = match range {
+        Some((start, end)) if end > start => (start, end - start),
+        _ => (0, 0),
+    };
+    let n = if len > ARGS_LEN as u64 { ARGS_LEN as u32 } else { len as u32 };
+    unsafe {
+        (*record).event = *event;
+        // Ring memory is not zeroed; clear it so no stale bytes reach userspace.
+        let words = (*record).args.as_mut_ptr().cast::<u64>();
+        for i in 0..ARGS_LEN / 8 {
+            words.add(i).write_unaligned(0);
+        }
+        let copied = n > 0
+            && bpf_probe_read_user((*record).args.as_mut_ptr().cast(), n, start as *const _) == 0;
+        (*record).args_len = if copied { n } else { 0 };
+        (*record).truncated = (copied && len > ARGS_LEN as u64) as u32;
+    }
+    entry.submit(0);
+    true
 }
 
 /// Lifecycle hooks run in the subject's context (the parent for a fork).

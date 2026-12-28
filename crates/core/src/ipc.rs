@@ -67,6 +67,9 @@ pub struct StatusInfo {
     /// Whether each switch records both tasks' cgroups (`[bpf].cgroups`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cgroups: bool,
+    /// Whether exec events carry their arguments (`[bpf].cmdlines`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cmdlines: bool,
     /// `[bpf].filter_cgroups`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_scope: Option<Box<CgroupScope>>,
@@ -137,6 +140,7 @@ mod tests {
                 filter_tgids: Box::default(),
                 runq_measured: false,
                 cgroups: false,
+                cmdlines: false,
                 cgroup_scope: None,
             }
             .into(),

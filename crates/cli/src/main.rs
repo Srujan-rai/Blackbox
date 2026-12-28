@@ -260,6 +260,9 @@ fn print_status(info: StatusInfo) {
                 info.filter_pids
             );
         }
+        if info.cmdlines {
+            println!("  exec arguments  recorded (up to 248 bytes each)");
+        }
         if info.cgroups {
             println!("  cgroups         recorded for both tasks of every switch");
         }

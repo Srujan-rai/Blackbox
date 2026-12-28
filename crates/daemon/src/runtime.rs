@@ -672,6 +672,8 @@ mod tests {
             value: 0,
             comm: "bash".into(),
             name: "/usr/bin/git".into(),
+            argv: Vec::new(),
+            argv_truncated: false,
         });
         let dump = rt.build_dump("manual", Some("requested"));
         assert_eq!(dump.lifecycle.len(), 1);
@@ -714,6 +716,8 @@ mod tests {
                 value: 120,
                 comm: "x".into(),
                 name: String::new(),
+                argv: Vec::new(),
+                argv_truncated: false,
             });
         }
         assert!(rt.lifecycle().len() <= 100);
@@ -736,6 +740,8 @@ mod tests {
             value: 0,
             comm: "worker".into(),
             name: String::new(),
+            argv: Vec::new(),
+            argv_truncated: false,
         };
         let second = 1_000_000_000;
         rt.lifecycle_mut().push(life(second));

@@ -62,7 +62,7 @@ pub fn read_drops(drops: &PerCpuArray<MapData, u64>) -> (u64, u64) {
 /// long as they want events (the collector thread holds it for its whole
 /// lifetime, which makes shutdown = detach).
 pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
-    load_scoped(bpf_obj, filter_pids, &[], CgroupMode::Off)
+    load_scoped(bpf_obj, filter_pids, &[], CgroupMode::Off, false)
 }
 
 /// How the process hooks treat cgroups.
@@ -110,6 +110,7 @@ pub(crate) fn load_scoped(
     filter_pids: &[u32],
     filter_tgids: &[u32],
     cgroups: CgroupMode,
+    cmdlines: bool,
 ) -> Result<Loaded> {
     let mut ebpf =
         aya::Ebpf::load_file(bpf_obj).with_context(|| format!("loading {}", bpf_obj.display()))?;
@@ -170,6 +171,14 @@ pub(crate) fn load_scoped(
         attach_required(&mut ebpf, "sched_switch", "sched", "sched_switch")?;
     }
     configure_fork_layout(&mut ebpf);
+    if cmdlines {
+        // Set before the exec hook attaches, like every other layout.
+        let layout = crate::task_layout::cmdline_layout()?;
+        let map = ebpf
+            .map_mut("CMDLINE_LAYOUT")
+            .context("bpf.cmdlines requires a newer BPF object")?;
+        Array::<_, [u32; 4]>::try_from(map)?.set(0, layout, 0)?;
+    }
     for event in [
         "sched_process_fork",
         "sched_process_exec",

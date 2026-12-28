@@ -501,7 +501,7 @@ fn on_process_exec(ctx: TracePointContext) {
     let Some(tgid) = lifecycle_group(pid, old_pid) else {
         return;
     };
-    emit_lifecycle(&Lifecycle {
+    let event = Lifecycle {
         ts_ns: unsafe { bpf_ktime_get_ns() },
         value: 0,
         kind: KIND_EXEC,
@@ -510,7 +510,10 @@ fn on_process_exec(ctx: TracePointContext) {
         tgid,
         comm,
         name: read_data_loc_name(&ctx, filename_loc),
-    });
+    };
+    if !process::emit_exec_args(&event) {
+        emit_lifecycle(&event);
+    }
 }
 
 /// `exit` — a task is exiting. Offsets match

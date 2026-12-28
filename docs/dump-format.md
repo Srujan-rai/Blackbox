@@ -15,7 +15,7 @@ the machine it came from.
 | `events` | the `sched_switch` records, with raw monotonic ns timestamps. `runq_ns` (schema 3, omitted when 0) is how long `next_pid` waited on a run queue before this switch |
 | `filter_pids` | Optional list of traced thread IDs. When both filters are absent, readers assume machine-wide collection. Older dumps can lack this field even when recorded with a filter. |
 | `runq_measured` | `true` when the recording object measured run-queue latency. `false` (or absent) means woken tasks' waits are folded into blocked time. New in schema 3 |
-| `lifecycle` | fork/exec/exit events with `kind`, `pid`, `peer_pid`, optional `value` (exit priority), `comm` and `name` (child comm on fork, executed path on exec). New in schema 2 |
+| `lifecycle` | fork/exec/exit events with `kind`, `pid`, `peer_pid`, optional `value` (exit priority), `comm` and `name` (child comm on fork, executed path on exec). New in schema 2. With `[bpf].cmdlines`, an exec also has `argv` (the arguments, `argv[0]` first, at most 248 bytes in all) and `argv_truncated: true` when they were cut; both are omitted otherwise, and older readers ignore them |
 
 ## Process-scoped traces
 

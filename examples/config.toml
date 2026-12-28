@@ -76,6 +76,11 @@ timestamped_names = true
 # Not combinable with filter_pids or filter_tgids.
 # filter_cgroups = ["/system.slice/nginx.service"]
 
+# Keep each exec's arguments (up to 248 bytes) in dumps and reports. Off by
+# default: arguments can contain passwords and tokens, and dumps keep them.
+# The environment is never read.
+# cmdlines = false
+
 [ipc]
 # Whether `blackbox dump` and `blackbox stop` require the daemon's owner or
 # root. Access is checked per request via SO_PEERCRED on the control socket

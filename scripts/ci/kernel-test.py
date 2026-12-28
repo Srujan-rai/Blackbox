@@ -242,8 +242,40 @@ def cgroup_scope():
     print("Cgroup scope passed for", kept, "outside", outside)
 
 
+def cmdlines():
+    # Arguments are recorded, long ones are cut and flagged, and the
+    # environment that follows argv in memory never appears.
+    config = Path("/tmp/cmdlines.toml")
+    config.write_text("[bpf]\ncmdlines = true\n")
+    secret = "env-secret-" + "x" * 20
+    long_arg = "a" * 300
+    with recording("--config", config) as status:
+        assert "exec arguments  recorded" in status
+        env = dict(os.environ, BLACKBOX_SECRET=secret)
+        for args in (["echo", "hello world", "two"], ["echo", long_arg]):
+            subprocess.run(["/bin/busybox", *args], check=True, env=env,
+                           stdout=subprocess.DEVNULL)
+        time.sleep(0.2)
+        path = "/tmp/cmdlines.json"
+        cli("dump", "-o", path)
+    text = Path(path).read_text()
+    assert secret not in text, "environment leaked into the dump"
+    execs = [e for e in json.loads(text)["lifecycle"]
+             if e["kind"] == "exec" and e["name"].endswith("busybox")]
+    argvs = [e.get("argv") for e in execs]
+    assert ["/bin/busybox", "echo", "hello world", "two"] in argvs, argvs
+    cut = [e for e in execs if e.get("argv", [""])[1:2] == ["echo"]
+           and e["argv"][-1].startswith("aaa")]
+    assert cut and cut[0]["argv_truncated"], cut
+    assert len("\0".join(cut[0]["argv"])) <= 248
+    report = cli("report", path)
+    assert "/bin/busybox echo hello world two" in report, report
+    print("Command lines passed:", len(execs), "execs")
+
+
 smoke()
 if mode == "smoke":
+    cmdlines()
     process_scope()
     cgroup_attribution()
     cgroup_scope()

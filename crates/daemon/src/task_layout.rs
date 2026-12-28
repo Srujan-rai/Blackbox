@@ -42,14 +42,28 @@ fn field_offset(btf: &TypeInformation, ty: &str, field: &str, size: usize) -> Re
     Ok(bytes)
 }
 
+/// CMDLINE_LAYOUT in the BPF crate: `[1, task_struct.mm,
+/// mm_struct.arg_start, mm_struct.arg_end]`.
+pub fn cmdline_layout() -> Result<[u32; 4]> {
+    let btf = load_btf()?;
+    Ok([
+        1,
+        field_offset(&btf, "task_struct", "mm", 8)?,
+        field_offset(&btf, "mm_struct", "arg_start", 8)?,
+        field_offset(&btf, "mm_struct", "arg_end", 8)?,
+    ])
+}
+
+fn load_btf() -> Result<TypeInformation> {
+    let bytes = std::fs::read("/sys/kernel/btf/vmlinux").context("reading kernel BTF")?;
+    TypeInformation::new(&Bytes(bytes)).map_err(|err| anyhow!("parsing kernel BTF: {err:?}"))
+}
+
 impl TaskLayout {
     /// `cgroup_mode` is CGROUP_LAYOUT's first word: 0 none, 1 record,
     /// 2 record and filter.
     pub fn load(cgroup_mode: u32) -> Result<Self> {
-        let bytes = std::fs::read("/sys/kernel/btf/vmlinux")
-            .context("reading kernel BTF for process or cgroup recording")?;
-        let btf = TypeInformation::new(&Bytes(bytes))
-            .map_err(|err| anyhow!("parsing kernel BTF: {err:?}"))?;
+        let btf = load_btf()?;
         let offset = |field: &str, size: usize| field_offset(&btf, "task_struct", field, size);
         // BTF includes the callback's extra data pointer before the raw args.
         // A 5.15 kernel can lack the final prev_state argument. Reading it
@@ -101,5 +115,24 @@ impl TaskLayout {
             ],
             switch_program,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Reads this machine's BTF, so it checks real kernel layouts; skipped
+    /// where the kernel has none.
+    #[test]
+    fn offsets_resolve_on_this_kernel() {
+        if !std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {
+            return;
+        }
+        let args = super::cmdline_layout().unwrap();
+        assert!(
+            args[3] == args[2] + 8,
+            "arg_end follows arg_start: {args:?}"
+        );
+        let layout = super::TaskLayout::load(2).unwrap();
+        assert!(layout.cgroups.is_some_and(|c| c[0] == 2));
     }
 }

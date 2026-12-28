@@ -836,6 +836,8 @@ mod tests {
             value: 0,
             comm: EVIL.into(),
             name: EVIL.into(),
+            argv: Vec::new(),
+            argv_truncated: false,
         })
         .collect();
 
@@ -1128,6 +1130,8 @@ mod tests {
                 value: 0,
                 comm: "bash".into(),
                 name: "/usr/bin/psql".into(),
+                argv: Vec::new(),
+                argv_truncated: false,
             },
             LifecycleEvent {
                 tgid: 0,
@@ -1138,6 +1142,8 @@ mod tests {
                 value: 0,
                 comm: "psql".into(),
                 name: String::new(),
+                argv: Vec::new(),
+                argv_truncated: false,
             },
         ];
         d.overhead.lifecycle_recorded = 2;

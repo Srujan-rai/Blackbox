@@ -88,6 +88,48 @@ impl LifecycleRecord {
     }
 }
 
+/// Argument bytes carried by an exec record with `[bpf].cmdlines`.
+pub const ARGS_LEN: usize = 248;
+
+/// An exec record followed by the new program's arguments: the 64-byte
+/// [`LifecycleRecord`], `args_len: u32`, `truncated: u32`, then
+/// [`ARGS_LEN`] bytes of NUL-separated arguments. 320 bytes in all.
+pub const EXEC_ARGS_SIZE: usize = 64 + 8 + ARGS_LEN;
+
+/// Decode a lifecycle ring record of either size: the plain record, or an
+/// exec record with arguments. Returns the event, with `argv` filled for the
+/// latter, or `None` for a malformed record.
+pub fn decode_lifecycle(bytes: &[u8]) -> Option<LifecycleEvent> {
+    if bytes.len() != EXEC_ARGS_SIZE {
+        return LifecycleEvent::from_record(&LifecycleRecord::from_bytes(bytes)?);
+    }
+    let record = LifecycleRecord::from_bytes(&bytes[..64])?;
+    if record.kind() != Some(LifecycleKind::Exec) {
+        return None;
+    }
+    let len = u32::from_ne_bytes(field(bytes, 64)?) as usize;
+    let truncated = u32::from_ne_bytes(field(bytes, 68)?) != 0;
+    let args = bytes.get(72..72 + len.min(ARGS_LEN))?;
+    let mut event = LifecycleEvent::from_record(&record)?;
+    event.argv = split_args(args);
+    event.argv_truncated = truncated;
+    Some(event)
+}
+
+/// NUL-separated arguments as strings. The kernel ends each with a NUL;
+/// trailing NULs are padding, not empty arguments.
+fn split_args(bytes: &[u8]) -> Vec<String> {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let bytes = &bytes[..end];
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    bytes
+        .split(|&b| b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
+}
+
 /// Which lifecycle event this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -134,6 +176,13 @@ pub struct LifecycleEvent {
     pub comm: String,
     /// `fork`: the child's comm. `exec`: the executed path. `exit`: empty.
     pub name: String,
+    /// `exec` with `[bpf].cmdlines`: the new program's arguments, `argv[0]`
+    /// first, cut at [`ARGS_LEN`] bytes. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    /// True when `argv` was cut short; its last entry may be partial.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub argv_truncated: bool,
 }
 
 impl LifecycleEvent {
@@ -147,6 +196,8 @@ impl LifecycleEvent {
             value: record.value,
             comm: record.comm_str().to_owned(),
             name: record.name_str().to_owned(),
+            argv: Vec::new(),
+            argv_truncated: false,
         })
     }
 
@@ -172,7 +223,15 @@ impl LifecycleEvent {
                 } else {
                     printable(&self.name)
                 };
-                format!("exec:  {} (pid {})", what, self.pid)
+                let mut line = format!("exec:  {} (pid {})", what, self.pid);
+                if !self.argv.is_empty() {
+                    let args: Vec<_> = self.argv.iter().map(|a| printable(a)).collect();
+                    line.push_str(&format!(": {}", args.join(" ")));
+                    if self.argv_truncated {
+                        line.push_str(" ...");
+                    }
+                }
+                line
             }
             LifecycleKind::Exit => format!(
                 "exit:  {} (pid {}, prio {})",
@@ -284,6 +343,8 @@ mod tests {
             value: 0,
             comm: "bash".into(),
             name: path.into(),
+            argv: Vec::new(),
+            argv_truncated: false,
         }
     }
 
@@ -373,6 +434,37 @@ mod tests {
     }
 
     #[test]
+    fn exec_records_with_arguments_decode_and_render_safely() {
+        let mut bytes = vec![0u8; EXEC_ARGS_SIZE];
+        bytes[..64].copy_from_slice(&wire_bytes(&LifecycleRecord {
+            ts_ns: 5,
+            kind: KIND_EXEC,
+            pid: 42,
+            comm: *b"curl\0\0\0\0\0\0\0\0\0\0\0\0",
+            name: *b"/usr/bin/curl\0\0\0",
+            ..Default::default()
+        }));
+        let args = b"curl\0-H\0x: \x1b[2J\0";
+        bytes[64..68].copy_from_slice(&(args.len() as u32).to_ne_bytes());
+        bytes[68..72].copy_from_slice(&1u32.to_ne_bytes());
+        bytes[72..72 + args.len()].copy_from_slice(args);
+        let event = decode_lifecycle(&bytes).unwrap();
+        assert_eq!(event.argv, ["curl", "-H", "x: \x1b[2J"]);
+        assert!(event.argv_truncated);
+        let line = event.describe();
+        assert!(line.ends_with(": curl -H x: \\u{1b}[2J ..."), "{line}");
+        // A length past the buffer is clamped, not trusted.
+        bytes[64..68].copy_from_slice(&9999u32.to_ne_bytes());
+        assert_eq!(decode_lifecycle(&bytes).unwrap().argv.len(), 3);
+        // Only exec carries arguments.
+        bytes[16..20].copy_from_slice(&KIND_FORK.to_ne_bytes());
+        assert!(decode_lifecycle(&bytes).is_none());
+        assert!(decode_lifecycle(&bytes[..100]).is_none());
+        assert!(decode_lifecycle(&wire_bytes(&LifecycleRecord::default())).is_some());
+        assert!(split_args(b"").is_empty() && split_args(b"\0").is_empty());
+    }
+
+    #[test]
     fn describe_is_human_readable_for_every_kind() {
         let fork = LifecycleEvent {
             tgid: 0,
@@ -383,6 +475,8 @@ mod tests {
             value: 0,
             comm: "systemd".into(),
             name: "bash".into(),
+            argv: Vec::new(),
+            argv_truncated: false,
         };
         assert!(fork.describe().contains("systemd"));
         assert!(fork.describe().contains("bash"));
@@ -397,6 +491,8 @@ mod tests {
             value: 120,
             comm: "worker".into(),
             name: String::new(),
+            argv: Vec::new(),
+            argv_truncated: false,
         };
         assert!(exit.describe().contains("120"));
     }

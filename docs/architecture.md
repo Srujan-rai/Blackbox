@@ -229,6 +229,15 @@ The same discipline applies to the second record, `Lifecycle`
   capped to 15 characters; a bogus offset yields an empty name, never a dropped
   event.
 - `sched_process_exit` — `comm` 8, `pid` 24, `prio` 28.
+- With `[bpf].cmdlines`, the exec hook writes a 320-byte `ExecArgs`
+  record instead: the 64-byte `Lifecycle`, `args_len` and `truncated` as
+  `u32`, then 248 bytes of NUL-separated arguments copied with
+  `bpf_probe_read_user` from `current->mm->arg_start`, capped at `arg_end`.
+  The offsets of `task_struct.mm` and `mm_struct.arg_start/arg_end` come
+  from BTF into `CMDLINE_LAYOUT`. The record is reserved in the ring and
+  its argument bytes zeroed first, so no stale ring memory reaches
+  userspace. The collector tells the two record sizes apart
+  (`lifecycle::decode_lifecycle`).
 - `sched_wakeup` / `sched_wakeup_new` (no record emitted, see run-queue
   latency above) — only `pid` is read, at the offset the daemon parses from
   `sched_wakeup`'s `format` into `WAKEUP_LAYOUT` (default 24, after an inline

@@ -71,6 +71,11 @@ the dump must name the two live cgroups and the root, keep the removed one
 as an ID without a path, and stay schema 3 with no thread groups. The
 report and Perfetto must show the paths.
 
+The command-line test enables `cmdlines`, runs a short and a 300-byte
+command with a secret in the child's environment, and requires the exact
+argument list, a truncation flag on the long one, the arguments in the
+report, and no trace of the environment variable anywhere in the dump.
+
 The cgroup filter test selects `/svc-a` and a `/later` path that does not
 exist yet. A child cgroup created after attachment, `/svc-a` recreated with
 a new ID, and `/later` once created must all be recorded with their exit

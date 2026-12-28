@@ -39,6 +39,7 @@ timestamped_names = true
 # filter_tgids = [1234]        # alternatively, whole processes
 # cgroups      = false         # record each task's cgroup v2 at every switch
 # filter_cgroups = ["/system.slice/nginx.service"]  # or only these cgroups
+# cmdlines     = false         # keep exec arguments (may contain secrets)
 
 [ipc]
 # restrict_mutations = true    # (default) dump/stop need the daemon owner or root;
@@ -182,6 +183,17 @@ filter_cgroups = ["/system.slice/nginx.service", "/kubepods.slice"]
 - Like the PID filter, only selected tasks have complete histories. The
   other side of a kept switch carries cgroup 0 and is left out of CPU and
   wait statistics. Dumps use [schema 5](dump-format.md#cgroup-scoped-traces).
+
+## Command lines
+
+Set `[bpf].cmdlines = true` to keep each exec's arguments, up to 248 bytes,
+so the report shows `exec: /usr/bin/rsync (pid 4121): rsync -a /data
+/backup` instead of only the path, which is cut at 15 characters. Longer command lines end with `...`.
+It costs one user-memory read per exec and works with every filter.
+
+It is off by default because arguments can contain passwords and tokens,
+and dumps keep them. Read [what is recorded](security.md#what-is-recorded)
+before enabling it.
 
 ## PID filter
 

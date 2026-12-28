@@ -15,8 +15,19 @@ Only what the kernel puts in the scheduler tracepoints:
 - on `fork`, the child's `comm`; on `exec`, the **executed path** (up to 15
   characters, e.g. `/usr/bin/psql`)
 
-Blackbox does **not** capture command lines, arguments, environment variables
-or memory contents.
+By default Blackbox does **not** capture command lines, arguments,
+environment variables or memory contents.
+
+With `[bpf].cmdlines = true` (off by default) each recorded exec also keeps
+the new program's arguments, up to 248 bytes. Arguments can carry
+passwords, tokens or customer data (`mysql -pSECRET`, `curl -H
+"Authorization: ..."`), and dumps keep them for as long as the files
+exist. Enable it only where whoever can read the dump directory may also
+see those arguments. The BPF program reads only the `mm->arg_start` to
+`arg_end` range, never the environment that follows it, and the kernel
+VM tests check that an environment variable set for the child never
+appears in the dump. Cgroup paths (`[bpf].cgroups`) are recorded as they
+appear in the cgroup2 hierarchy and can include unit or container names.
 
 ## No network
 

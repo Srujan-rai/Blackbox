@@ -222,6 +222,7 @@ fn handle_client(
                     filter_tgids: rt.config().bpf.filter_tgids.clone().into_boxed_slice(),
                     runq_measured: rt.runq_measured(),
                     cgroups: rt.config().bpf.records_cgroups(),
+                    cmdlines: rt.config().bpf.cmdlines,
                     cgroup_scope: (!rt.config().bpf.filter_cgroups.is_empty()).then(|| {
                         Box::new(blackbox_core::ipc::CgroupScope {
                             paths: rt.config().bpf.filter_cgroups.clone(),
