@@ -24,6 +24,7 @@
 #![no_std]
 #![no_main]
 
+mod block;
 mod process;
 
 use aya_ebpf::helpers::gen::bpf_ktime_get_ns;
@@ -104,9 +105,11 @@ const _: () = assert!(core::mem::size_of::<Lifecycle>() == 64);
 /// the very stall being traced would leave no trace of having done so.
 const DROP_SLOT_SCHED: u32 = 0;
 const DROP_SLOT_LIFECYCLE: u32 = 1;
+/// Block I/O completions lost to a full `BLOCK` ring (`[bpf].block_io`).
+const DROP_SLOT_BLOCK: u32 = 2;
 
 #[map]
-static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
+static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(3, 0);
 
 #[inline(always)]
 fn count_drop(slot: u32) {
@@ -252,7 +255,7 @@ fn take_wait(pid: u32, now: u64) -> u32 {
 // Return 1 on every path, including a PID mismatch or a full ring. Only
 // Blackbox's own output should depend on our filter.
 macro_rules! observe {
-    ($name:ident, $handler:ident) => {
+    ($name:ident, $handler:path) => {
         #[unsafe(no_mangle)]
         #[unsafe(link_section = "tracepoint")]
         pub fn $name(ctx: *mut core::ffi::c_void) -> u32 {
@@ -268,6 +271,8 @@ observe!(sched_wakeup_new, on_wakeup);
 observe!(sched_process_fork, on_process_fork);
 observe!(sched_process_exec, on_process_exec);
 observe!(sched_process_exit, on_process_exit);
+observe!(block_rq_issue, block::on_issue);
+observe!(block_rq_complete, block::on_complete);
 
 #[inline(always)]
 fn on_switch(ctx: TracePointContext) {

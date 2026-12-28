@@ -1,3 +1,4 @@
+use blackbox_core::blockio::{BlockIoEvent, BlockIoRing};
 use blackbox_core::config::{Config, DumpConfig};
 use blackbox_core::dump::KernelStack;
 use blackbox_core::dump::{Dump, DumpEvent, HostSnapshot, OverheadInfo, TriggerInfo};
@@ -50,6 +51,10 @@ pub struct Runtime {
     bpf_error: Option<String>,
     runq_measured: bool,
     missing_cgroups: Vec<String>,
+    block_io: BlockIoRing,
+    block_io_kernel_drops: u64,
+    /// True once the block I/O programs attached.
+    block_io_active: bool,
     stacks: StackTable,
     /// Event time of the last stack-table compaction, so a table whose live
     /// stacks alone fill it is not rescanned on every new stack.
@@ -72,6 +77,10 @@ pub struct Capture {
     cgroups: bool,
     filter_cgroups: Vec<String>,
     max_duration_ns: u64,
+    block_io_recorded: bool,
+    block_io: Vec<BlockIoEvent>,
+    block_io_evicted: u64,
+    block_io_kernel_drops: u64,
     stacks_recorded: bool,
     /// Raw frames of every stack the captured events reference.
     stacks: Vec<(u32, Box<[u64]>)>,
@@ -110,6 +119,10 @@ impl Capture {
         let events = &events[skipped..];
         let skipped_life = lifecycle.partition_point(|e| e.ts_ns < cutoff);
         lifecycle.drain(..skipped_life);
+        let mut block_io = self.block_io;
+        block_io.sort_by_key(|e| e.ts_ns);
+        let skipped_io = block_io.partition_point(|e| e.ts_ns < cutoff);
+        block_io.drain(..skipped_io);
         let start_mono = events
             .first()
             .map(|e| e.ts_ns)
@@ -126,6 +139,9 @@ impl Capture {
             lifecycle_recorded: lifecycle.len() as u64,
             lifecycle_evicted: self.lifecycle_evicted + skipped_life as u64,
             lifecycle_dropped_kernel: self.lifecycle_kernel_drops,
+            block_io_recorded: block_io.len() as u64,
+            block_io_evicted: self.block_io_evicted + skipped_io as u64,
+            block_io_dropped_kernel: self.block_io_kernel_drops,
         };
 
         let mut dump = Dump::new(
@@ -143,6 +159,11 @@ impl Capture {
             overhead.events_evicted > 0 || overhead.lifecycle_evicted > 0,
         );
         dump.runq_measured = self.runq_measured;
+        if self.block_io_recorded {
+            dump.block_io_recorded = true;
+            dump.block_devices = crate::blockdev::names(block_io.iter().map(|e| e.dev));
+            dump.block_io = block_io;
+        }
         if self.stacks_recorded {
             dump.stacks_recorded = true;
             dump.stacks = symbolize(&self.stacks, &dump.events);
@@ -216,6 +237,7 @@ impl Runtime {
         // Lifecycle events are far rarer than sched_switch, so the same caps
         // are generous in practice while keeping the window identical.
         let lifecycle = LifecycleRing::new(config.history.max_events, config.history.max_seconds);
+        let block_io = BlockIoRing::new(config.history.max_events, config.history.max_seconds);
         Self {
             history,
             lifecycle,
@@ -233,6 +255,9 @@ impl Runtime {
             bpf_error: None,
             runq_measured: false,
             missing_cgroups: Vec::new(),
+            block_io,
+            block_io_kernel_drops: 0,
+            block_io_active: false,
             stacks: StackTable::default(),
             stacks_compacted_ns: None,
         }
@@ -245,6 +270,18 @@ impl Runtime {
     /// Fold one `oom_kill` counter reading in; `Some` means a new kill happened.
     pub fn observe_oom(&mut self, total: u64) -> Option<OomFired> {
         self.oom.observe(total)
+    }
+
+    pub fn set_block_io_active(&mut self, active: bool) {
+        self.block_io_active = active;
+    }
+
+    pub fn block_io_active(&self) -> bool {
+        self.block_io_active
+    }
+
+    pub fn record_block_io(&mut self, event: BlockIoEvent) {
+        self.block_io.push(event);
     }
 
     /// Like [`Self::record_switch`], with the outgoing task's kernel stack.
@@ -289,6 +326,7 @@ impl Runtime {
             let cutoff = now.saturating_sub(self.history.max_duration_ns());
             self.history.evict_before(cutoff);
             self.lifecycle.evict_before(cutoff);
+            self.block_io.evict_before(cutoff);
         }
     }
 
@@ -327,7 +365,8 @@ impl Runtime {
 
     /// Record the kernel-side ring buffer drop totals, as counted by the BPF
     /// program itself (`sched_switch`, lifecycle).
-    pub fn set_kernel_drops(&mut self, sched: u64, lifecycle: u64) {
+    pub fn set_kernel_drops(&mut self, sched: u64, lifecycle: u64, block_io: u64) {
+        self.block_io_kernel_drops = block_io;
         self.kernel_drops = sched;
         self.lifecycle_kernel_drops = lifecycle;
     }
@@ -421,6 +460,12 @@ impl Runtime {
             max_duration_ns: self.history.max_duration_ns(),
             stacks_recorded: self.config.bpf.stacks,
             stacks: self.captured_stacks(),
+            // Stays set if the collector later stops: what was recorded
+            // until then is still a block I/O recording.
+            block_io_recorded: self.block_io_active,
+            block_io: self.block_io.iter().copied().collect(),
+            block_io_evicted: self.block_io.evicted(),
+            block_io_kernel_drops: self.block_io_kernel_drops,
             trigger: TriggerInfo {
                 reason: trigger_reason.to_string(),
                 detail: trigger_detail.unwrap_or("").to_string(),

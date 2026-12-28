@@ -51,6 +51,11 @@ for binary in blackbox blackboxd blackbox-bench; do
     install_program "target/release/$binary" "bin/$binary"
 done
 install -m644 "${BLACKBOX_BPF_OBJECT:-blackbox-bpf.o}" "$root/blackbox-bpf.o"
+# The block I/O test needs a loop device; Debian builds the driver as a module.
+loop_module=$(find "$work/kernel/lib/modules" -name loop.ko 2>/dev/null | head -n1 || true)
+if [[ -n $loop_module ]]; then
+    install -m644 "$loop_module" "$root/loop.ko"
+fi
 install_program /usr/bin/python3 usr/bin/python3
 stdlib=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
 tar -C / --exclude='__pycache__' --exclude='site-packages' --exclude='dist-packages' -cf - "${stdlib#/}" | tar -C "$root" -xf -

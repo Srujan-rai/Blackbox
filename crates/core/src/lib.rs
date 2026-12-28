@@ -9,6 +9,7 @@
 //! (`crates/bpf`), which is compiled for `bpfel-unknown-none` and linked into
 //! the daemon.
 
+pub mod blockio;
 pub mod config;
 pub mod dump;
 pub mod event;

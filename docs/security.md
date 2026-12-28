@@ -29,6 +29,9 @@ VM tests check that an environment variable set for the child never
 appears in the dump. Cgroup paths (`[bpf].cgroups`) are recorded as they
 appear in the cgroup2 hierarchy and can include unit or container names.
 
+With `[bpf].block_io` dumps hold device numbers, sector positions and
+sizes of block requests, but no file names, data or processes.
+
 With `[bpf].stacks` dumps hold kernel function names and offsets from the
 stacks of blocked tasks. They never hold raw kernel addresses, which would
 reveal the randomized kernel base (KASLR) to anyone who can read a dump:

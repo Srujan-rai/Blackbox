@@ -71,6 +71,13 @@ the dump must name the two live cgroups and the root, keep the removed one
 as an ID without a path, and stay schema 3 with no thread groups. The
 report and Perfetto must show the paths.
 
+The block I/O test attaches a loop device to a tmpfs file (loading Debian
+6.1's `loop.ko`, which the VM script copies from the kernel package),
+enables `block_io`, and writes then reads 64 blocks with `O_DIRECT`. Every
+byte must appear as `loop0` reads and writes with a latency between 0 and
+1 s, the `fsync` must show as a flush, and the report must have the
+table.
+
 The kernel stack test enables `stacks`, runs `sleep` and a `cat` blocked on
 an empty pipe, and requires `nanosleep` in the sleeper's stacks,
 `pipe_read` in the reader's, the stack table in the report, and no raw

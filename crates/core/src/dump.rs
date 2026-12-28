@@ -178,13 +178,32 @@ pub struct OverheadInfo {
     /// dumps from daemons that predate kernel-side drop counting.
     #[serde(default)]
     pub lifecycle_dropped_kernel: u64,
+    /// Block I/O completions retained, evicted from their window, and lost
+    /// to a full kernel ring (`[bpf].block_io`). Absent when zero.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub block_io_recorded: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub block_io_evicted: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub block_io_dropped_kernel: u64,
 }
 
 impl OverheadInfo {
     /// True when the trace may be missing events.
     pub fn lossy(&self) -> bool {
-        self.events_dropped_kernel > 0 || self.lifecycle_dropped_kernel > 0
+        self.events_dropped_kernel > 0
+            || self.lifecycle_dropped_kernel > 0
+            || self.block_io_dropped_kernel > 0
     }
+}
+
+/// A block device number and its name when the dump was written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockDevice {
+    /// `major << 20 | minor`, as the block tracepoints report it.
+    pub dev: u32,
+    /// Kernel name such as `nvme0n1` or `sda2`; `None` if it went away.
+    pub name: Option<String>,
 }
 
 /// One complete dump.
@@ -232,6 +251,15 @@ pub struct Dump {
     /// switch; the other side reads 0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filter_cgroups: Vec<String>,
+    /// True when block I/O completions were recorded (`[bpf].block_io`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub block_io_recorded: bool,
+    /// Completed block requests in the window, by completion time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_io: Vec<crate::blockio::BlockIoEvent>,
+    /// Every device `block_io` mentions, sorted by number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_devices: Vec<BlockDevice>,
     /// True when blocking switch-outs carry kernel stacks (`[bpf].stacks`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stacks_recorded: bool,
@@ -417,6 +445,13 @@ impl Dump {
         } else if !self.filter_cgroups.is_empty() {
             return Err("cgroup scope requires schema 5".into());
         }
+        if !self.block_io_recorded && (!self.block_io.is_empty() || !self.block_devices.is_empty())
+        {
+            return Err("block I/O present but block_io_recorded is not set".into());
+        }
+        if self.block_devices.windows(2).any(|w| w[1].dev <= w[0].dev) {
+            return Err("block_devices must be sorted with distinct numbers".into());
+        }
         if self.stacks_recorded {
             if self.stacks.iter().any(|s| s.id == 0)
                 || self.stacks.windows(2).any(|w| w[1].id <= w[0].id)
@@ -509,6 +544,9 @@ impl Dump {
             filter_cgroups: Vec::new(),
             stacks_recorded: false,
             stacks: Vec::new(),
+            block_io_recorded: false,
+            block_io: Vec::new(),
+            block_devices: Vec::new(),
         }
     }
 
@@ -516,6 +554,15 @@ impl Dump {
     pub fn cgroup_path(&self, id: u64) -> Option<&str> {
         let i = self.cgroups.binary_search_by_key(&id, |c| c.id).ok()?;
         self.cgroups[i].path.as_deref()
+    }
+
+    /// The name of block device `dev`, or `major:minor` when unknown.
+    pub fn block_device_name(&self, dev: u32) -> String {
+        self.block_devices
+            .binary_search_by_key(&dev, |d| d.dev)
+            .ok()
+            .and_then(|i| self.block_devices[i].name.clone())
+            .unwrap_or_else(|| crate::blockio::dev_name(dev))
     }
 
     /// The frames of stack `id`, if the dump carries it.
@@ -583,6 +630,7 @@ mod tests {
                 lifecycle_recorded: 0,
                 lifecycle_evicted: 0,
                 lifecycle_dropped_kernel: 0,
+                ..Default::default()
             },
             HostSnapshot::default(),
             1_700_000_000_000_000_000,

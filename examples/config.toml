@@ -86,6 +86,11 @@ timestamped_names = true
 # blocking switch. Not combinable with filter_pids.
 # stacks = false
 
+# Record the issue-to-completion latency of every block I/O request. The
+# report summarises it per device and operation. Device-wide: the filters
+# above do not apply to it.
+# block_io = false
+
 [ipc]
 # Whether `blackbox dump` and `blackbox stop` require the daemon's owner or
 # root. Access is checked per request via SO_PEERCRED on the control socket

@@ -7,7 +7,7 @@
 
 use crate::event::printable;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dump::Dump;
@@ -51,6 +51,9 @@ pub fn render_report_with(dump: &Dump, opts: ReportOptions) -> String {
     }
     runq_latency(&mut out, dump, opts);
     gap_tables(&mut out, dump, opts);
+    if dump.block_io_recorded {
+        block_io_table(&mut out, dump);
+    }
     lifecycle_section(&mut out, dump, opts);
     if opts.per_cpu {
         per_cpu_table(&mut out, &slices, filtered);
@@ -165,6 +168,16 @@ fn integrity(out: &mut String, dump: &Dump, slices: &[OnCpuSlice]) {
             &format!(
                 "{} WARNING: fork, exec or exit events lost since attachment",
                 dump.overhead.lifecycle_dropped_kernel
+            ),
+        );
+    }
+    if dump.overhead.block_io_dropped_kernel > 0 {
+        kv(
+            out,
+            "block i/o drops",
+            &format!(
+                "{} WARNING: completed requests lost since attachment",
+                dump.overhead.block_io_dropped_kernel
             ),
         );
     }
@@ -555,6 +568,62 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
 
 /// Per kernel stack: blocked ns, sleeps, and blocked ns per (tgid, pid, comm).
 type ByStack<'a> = HashMap<u32, (u64, u64, HashMap<(u32, u32, &'a str), u64>)>;
+
+/// Block I/O latency per device and operation.
+fn block_io_table(out: &mut String, dump: &Dump) {
+    use crate::blockio::BlockOp;
+    rule(out, "block i/o latency");
+    out.push_str("  issue to completion, per device and operation\n\n");
+    let mut rows: BTreeMap<(String, BlockOp), (Vec<u64>, u64, u64)> = BTreeMap::new();
+    for io in &dump.block_io {
+        let row = rows
+            .entry((dump.block_device_name(io.dev), io.op()))
+            .or_default();
+        row.0.push(io.latency_ns);
+        row.1 += io.bytes();
+        row.2 += u64::from(io.error != 0);
+    }
+    if rows.is_empty() {
+        out.push_str("  none recorded\n\n");
+        return;
+    }
+    out.push_str(&format!(
+        "  {:<14} {:<8} {:>8} {:>10} {:>9} {:>9} {:>9}\n",
+        "device", "op", "count", "bytes", "p50", "p99", "max"
+    ));
+    for ((device, op), (mut lat, bytes, errors)) in rows {
+        lat.sort_unstable();
+        out.push_str(&format!(
+            "  {:<14} {:<8} {:>8} {:>10} {:>9} {:>9} {:>9}",
+            printable(&device),
+            op.name(),
+            lat.len(),
+            fmt_bytes(bytes),
+            fmt_dur(percentile(&lat, 50.0)),
+            fmt_dur(percentile(&lat, 99.0)),
+            fmt_dur(*lat.last().unwrap_or(&0)),
+        ));
+        if errors > 0 {
+            out.push_str(&format!("  {errors} failed"));
+        }
+        out.push('\n');
+    }
+    out.push('\n');
+}
+
+fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n}B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1}{}", UNITS[unit])
+}
 
 /// Kernel frames shown per stack, after the scheduler's own.
 const STACK_FRAMES_SHOWN: usize = 6;
@@ -1375,6 +1444,46 @@ mod tests {
         assert!(table.contains("(no symbols"), "{table}");
         // Without stacks the section is absent.
         assert!(!render_report(&dump(vec![], NS)).contains("kernel stack"));
+    }
+
+    #[test]
+    fn block_io_is_summarised_per_device_and_operation() {
+        let io = |ts, latency_ms: u64, rwbs: &str, error| {
+            let mut flags = [0u8; 8];
+            flags[..rwbs.len()].copy_from_slice(rwbs.as_bytes());
+            crate::blockio::BlockIoEvent {
+                ts_ns: ts,
+                latency_ns: latency_ms * 1_000_000,
+                dev: (259 << 20) | 1,
+                sector: 0,
+                nr_sector: 8,
+                error,
+                rwbs: flags,
+            }
+        };
+        let mut d = dump(vec![], 10 * NS);
+        d.block_io_recorded = true;
+        d.block_io = vec![io(1, 1, "R", 0), io(2, 3, "RA", 0), io(3, 40, "WS", -5)];
+        d.block_devices = vec![crate::dump::BlockDevice {
+            dev: (259 << 20) | 1,
+            name: Some("nvme0n1p1".into()),
+        }];
+        d.validate().unwrap();
+        let r = render_report(&d);
+        let table = section(&r, "block i/o latency", "process lifecycle");
+        assert!(
+            table.contains(
+                "nvme0n1p1      read            2     8.0KiB     1.0ms     3.0ms     3.0ms"
+            ),
+            "{table}"
+        );
+        assert!(
+            table.contains("write           1     4.0KiB    40.0ms") && table.contains("1 failed"),
+            "{table}"
+        );
+        d.block_devices.clear();
+        assert!(render_report(&d).contains("259:1"));
+        assert!(!render_report(&dump(vec![], NS)).contains("block i/o"));
     }
 
     #[test]

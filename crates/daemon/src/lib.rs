@@ -1,3 +1,4 @@
+mod blockdev;
 pub mod bpf;
 mod cgroupfs;
 pub mod collect;

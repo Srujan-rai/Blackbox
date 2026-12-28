@@ -23,24 +23,33 @@ pub struct Loaded {
     /// are not to be trusted (an older object leaves them as undefined
     /// padding) and the collector zeroes them.
     pub runq: bool,
+    /// Completed block requests (`[bpf].block_io`), or `None` when not
+    /// requested or the block tracepoints could not be used.
+    pub block: Option<RingBuf<MapData>>,
 }
 
 /// Slots in the BPF `DROPS` per-CPU array; mirrors the BPF crate.
 const DROP_SLOT_SCHED: u32 = 0;
 const DROP_SLOT_LIFECYCLE: u32 = 1;
+const DROP_SLOT_BLOCK: u32 = 2;
 
-/// Sum the per-CPU drop counters: `(sched_switch, lifecycle)`.
+/// Sum the per-CPU drop counters: `(sched_switch, lifecycle, block I/O)`.
+/// An object with only two slots reads 0 for block I/O.
 ///
 /// A read failure yields 0 for that slot rather than an error: the counters
 /// are diagnostics, and a missing reading must not stop collection.
-pub fn read_drops(drops: &PerCpuArray<MapData, u64>) -> (u64, u64) {
+pub fn read_drops(drops: &PerCpuArray<MapData, u64>) -> (u64, u64, u64) {
     let sum = |slot: u32| {
         drops
             .get(&slot, 0)
             .map(|values| values.iter().fold(0u64, |acc, v| acc.saturating_add(*v)))
             .unwrap_or(0)
     };
-    (sum(DROP_SLOT_SCHED), sum(DROP_SLOT_LIFECYCLE))
+    (
+        sum(DROP_SLOT_SCHED),
+        sum(DROP_SLOT_LIFECYCLE),
+        sum(DROP_SLOT_BLOCK),
+    )
 }
 
 /// Load `blackbox-bpf.o`, attach its tracepoints, and hand back both ring
@@ -62,7 +71,15 @@ pub fn read_drops(drops: &PerCpuArray<MapData, u64>) -> (u64, u64) {
 /// long as they want events (the collector thread holds it for its whole
 /// lifetime, which makes shutdown = detach).
 pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
-    load_scoped(bpf_obj, filter_pids, &[], CgroupMode::Off, false, false)
+    load_scoped(
+        bpf_obj,
+        filter_pids,
+        &[],
+        CgroupMode::Off,
+        false,
+        false,
+        false,
+    )
 }
 
 /// How the process hooks treat cgroups.
@@ -112,6 +129,7 @@ pub(crate) fn load_scoped(
     cgroups: CgroupMode,
     cmdlines: bool,
     stacks: bool,
+    block_io: bool,
 ) -> Result<Loaded> {
     let mut ebpf =
         aya::Ebpf::load_file(bpf_obj).with_context(|| format!("loading {}", bpf_obj.display()))?;
@@ -218,6 +236,8 @@ pub(crate) fn load_scoped(
             })
     };
 
+    let block = block_io && attach_block_io(&mut ebpf);
+
     let events_map = ebpf
         .take_map("EVENTS")
         .ok_or_else(|| anyhow!("map 'EVENTS' not found"))?;
@@ -239,13 +259,47 @@ pub(crate) fn load_scoped(
         },
         None => None,
     };
+    let block = if block {
+        ebpf.take_map("BLOCK")
+            .and_then(|m| RingBuf::try_from(m).ok())
+    } else {
+        None
+    };
     Ok(Loaded {
         ebpf,
         events: ringbuf,
         lifecycle,
         drops,
         runq,
+        block,
     })
+}
+
+/// Configure and attach the block I/O programs. Best-effort: on failure the
+/// daemon logs why and records switches without block I/O.
+fn attach_block_io(ebpf: &mut Ebpf) -> bool {
+    // `rwbs` moved when `ioprio` was added in front of it; read where.
+    let Some(rwbs) = tracefs::read_field_offset("block", "block_rq_complete", "rwbs") else {
+        eprintln!("blackboxd: cannot read block_rq_complete's format; block I/O not recorded");
+        return false;
+    };
+    let configured = ebpf
+        .map_mut("BLOCK_LAYOUT")
+        .ok_or_else(|| anyhow!("{} predates block I/O recording", "the BPF object"))
+        .and_then(|map| Ok(Array::<_, [u32; 2]>::try_from(map)?.set(0, [1, rwbs], 0)?));
+    let attached = configured.and_then(|()| {
+        for event in ["block_rq_issue", "block_rq_complete"] {
+            attach_required(ebpf, event, "block", event)?;
+        }
+        Ok(())
+    });
+    match attached {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("blackboxd: block I/O not recorded: {err:#}");
+            false
+        }
+    }
 }
 
 fn raw_program<'a>(ebpf: &'a mut Ebpf, name: &str) -> Result<&'a mut RawTracePoint> {

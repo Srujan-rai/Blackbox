@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blackbox_core::blockio::BlockIoEvent;
 use blackbox_core::event::{KernelFrames, SchedSwitch, RUNQ_UNKNOWN};
 use blackbox_core::lifecycle::LifecycleEvent;
 use blackbox_core::oom;
@@ -164,6 +165,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         mut lifecycle,
         drops,
         runq,
+        mut block,
     } = match load_scoped(
         &object,
         filter_pids,
@@ -171,6 +173,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         mode,
         cfg.cmdlines,
         stacks,
+        cfg.block_io,
     ) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -184,6 +187,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         let mut rt = lock_runtime(&runtime);
         rt.set_bpf_status(true, None);
         rt.set_runq_measured(runq);
+        rt.set_block_io_active(block.is_some());
         rt.latency_enabled()
     };
     if !runq {
@@ -218,6 +222,9 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     }
     if stacks {
         eprintln!("blackboxd: recording the kernel stack of every task that blocks");
+    }
+    if block.is_some() {
+        eprintln!("blackboxd: recording block I/O latency");
     }
     if cgroups && !crate::cgroupfs::v2_mounted() {
         eprintln!(
@@ -263,6 +270,8 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     let mut backlog = false;
     let mut batch = Vec::with_capacity(MAX_BATCH);
     let mut lifecycle_batch: Vec<LifecycleEvent> = Vec::with_capacity(64);
+    let mut block_batch: Vec<BlockIoEvent> = Vec::new();
+    let mut malformed_block: u64 = 0;
 
     while !stop_requested() {
         // At the top of the loop, so no `continue` below can skip it. Skipped
@@ -380,13 +389,37 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             }
         }
 
-        backlog = switches_read == MAX_BATCH || lifecycle_read == MAX_BATCH;
+        // Block completions: the ring is drained every pass, so it needs no
+        // poll entry of its own.
+        let mut block_read = 0;
+        if let Some(ring) = block.as_mut() {
+            for _ in 0..MAX_BATCH {
+                let Some(item) = ring.next() else { break };
+                block_read += 1;
+                match BlockIoEvent::from_bytes(&item) {
+                    Some(event) => block_batch.push(event),
+                    None => {
+                        malformed_block += 1;
+                        if malformed_block == 1 {
+                            eprintln!(
+                                "blackboxd: block I/O record of unexpected size discarded — \
+                                 {} may be a stale build (further discards only counted)",
+                                object.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        backlog =
+            switches_read == MAX_BATCH || lifecycle_read == MAX_BATCH || block_read == MAX_BATCH;
 
         if let Some(drops) = drops.as_ref() {
             if last_drop_read.elapsed() >= DROP_REFRESH {
                 last_drop_read = Instant::now();
-                let (sched, life) = crate::bpf::read_drops(drops);
-                lock_runtime(&runtime).set_kernel_drops(sched, life);
+                let (sched, life, block_io) = crate::bpf::read_drops(drops);
+                lock_runtime(&runtime).set_kernel_drops(sched, life, block_io);
             }
         }
 
@@ -407,7 +440,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             note_missing_cgroups(&runtime, &missing);
         }
 
-        if batch.is_empty() && lifecycle_batch.is_empty() {
+        if batch.is_empty() && lifecycle_batch.is_empty() && block_batch.is_empty() {
             continue;
         }
         collected += batch.len() as u64;
@@ -422,6 +455,9 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         }
         for event in lifecycle_batch.drain(..) {
             rt.lifecycle_mut().push(event);
+        }
+        for event in block_batch.drain(..) {
+            rt.record_block_io(event);
         }
     }
 

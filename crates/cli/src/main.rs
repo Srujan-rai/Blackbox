@@ -266,6 +266,9 @@ fn print_status(info: StatusInfo) {
         if info.cgroups {
             println!("  cgroups         recorded for both tasks of every switch");
         }
+        if info.block_io {
+            println!("  block i/o       latency recorded per device");
+        }
         if info.stacks {
             println!("  kernel stacks   recorded when a task blocks");
             if info.stacks_dropped > 0 {

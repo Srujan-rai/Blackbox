@@ -255,6 +255,18 @@ The same discipline applies to the second record, `Lifecycle`
   latency above) — only `pid` is read, at the offset the daemon parses from
   `sched_wakeup`'s `format` into `WAKEUP_LAYOUT` (default 24, after an inline
   `comm[16]`), for the same reason as fork.
+- `block_rq_issue` / `block_rq_complete` (`[bpf].block_io`, in
+  `crates/bpf/src/block.rs`): issue stores `bpf_ktime_get_ns()` in the
+  `BLOCK_INFLIGHT` LRU map keyed by `(dev, sector)`; completion takes it and
+  writes a 48-byte `BlockIo` record (completion time, latency, sector, dev,
+  nr_sector, error, 8 bytes of `rwbs`) to its own `BLOCK` ring, drops
+  counted in `DROPS` slot 2. A completion with no recorded issue (issued
+  before attach, or evicted) is skipped, never guessed. Offsets: `dev` 8,
+  `sector` 16, `nr_sector` 24, `error` 28 on every tested kernel; `rwbs`
+  moved from 32 to 34 in 7.0, so its offset is parsed from the format file
+  into `BLOCK_LAYOUT`. Attaching is best-effort: on failure the daemon logs
+  why and records switches without block I/O. Device names come from
+  `/sys/dev/block/MAJ:MIN/uevent` at dump time (`blockdev.rs`, unlocked).
 
 The [kernel matrix](validation.md#live-kernel-matrix) exercises these
 layouts with a known child process. A lifecycle record whose `kind` is unknown is dropped in userspace,

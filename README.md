@@ -70,6 +70,9 @@ longest scheduler delays
 - **Which service or container.** Set [`cgroups = true`](docs/configuration.md#cgroup-attribution)
   and the report ranks CPU time and run-queue waits by cgroup v2 path, or
   record only some services with `filter_cgroups`, restarts included.
+- **Which disk, how slow.** `block_io = true` records every block request's
+  latency; the report shows p50, p99 and max per device for reads, writes
+  and flushes.
 - **Blocked on what.** `stacks = true` records the kernel stack of every
   task that blocks, and the report ranks blocked time by stack
   (`io_schedule` under `filemap_fault`, `pipe_read`, `futex_wait`).

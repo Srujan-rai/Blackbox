@@ -44,6 +44,25 @@ existing field, and a reader that ignores them still computes correct
 totals. A dump without `cgroups_recorded` must not carry cgroup IDs or
 names.
 
+## Block I/O
+
+Dumps recorded with `[bpf].block_io` set `block_io_recorded: true` and
+carry `block_io`, completed requests sorted by completion time:
+
+```json
+{ "ts_ns": 15430787310, "latency_ns": 1150925, "dev": 7340032,
+  "sector": 0, "nr_sector": 8, "rwbs": "WS" }
+```
+
+`dev` is `major << 20 | minor`; `block_devices` names every device
+mentioned, sorted, as `{ "dev": 7340032, "name": "loop0" }` (`null` if it
+went away). `rwbs` holds the kernel's flag letters only. `error`, a
+negative errno, is omitted when 0. `overhead` gains `block_io_recorded`,
+`block_io_evicted` and `block_io_dropped_kernel`, omitted when 0; drops
+count toward `lossy`. No schema bump: older readers ignore the fields. A
+dump without `block_io_recorded` must not carry `block_io` or
+`block_devices`.
+
 ## Kernel stacks
 
 Dumps recorded with `[bpf].stacks` set `stacks_recorded: true`. A switch
