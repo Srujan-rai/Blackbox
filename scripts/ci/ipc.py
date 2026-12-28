@@ -23,6 +23,7 @@ printf 'shipped \\033[31m%s\\n' "$3" >&2
 if [ -e {work}/hang ]; then sleep 30 & echo $! > {work}/sleeper; wait; fi
 """)
     hook.chmod(0o755)
+    prom = work / "metrics" / "blackbox.prom"
     config.write_text(f"""
 [pressure]
 cpu = {{ enabled = false }}
@@ -35,6 +36,9 @@ keep_last = 1
 [hook]
 command = [{json.dumps(str(hook))}, "--to", "a b"]
 timeout_ms = 1500
+[metrics]
+textfile = {json.dumps(str(prom))}
+interval_ms = 1000
 """)
 
     def cli(*args):
@@ -108,10 +112,24 @@ timeout_ms = 1500
             perfetto = json.loads(cli("report", manual, "--perfetto"))
             assert any(e["name"] == "trigger: manual" for e in perfetto["traceEvents"])
             assert "manual" in cli("status")
+            # The metrics thread rewrites the textfile every second. Checked
+            # before the hook test, which makes dumps of its own.
+            time.sleep(1.5)
+            assert stat.S_IMODE(prom.stat().st_mode) == 0o644
+            samples = {}
+            for line in prom.read_text().splitlines():
+                if not line.startswith("#"):
+                    name, value = line.rsplit(" ", 1)
+                    samples[name] = float(value)
+            assert samples['blackbox_triggers_total{reason="manual"}'] == 3, samples
+            assert samples["blackbox_dumps_written_total"] == 3, samples
+            assert samples["blackbox_bpf_attached"] == 0, samples
+            assert f"metrics           {prom}" in cli("status")
             check_hook(work, cli, dumps)
             assert "blackboxd stopped" in cli("stop")
             assert daemon.wait(timeout=5) == 0
             assert not socket.exists()
+            assert not prom.exists(), "a clean stop removes the metrics file"
         finally:
             if daemon.poll() is None:
                 daemon.kill()

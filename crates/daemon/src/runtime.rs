@@ -4,16 +4,18 @@ use blackbox_core::dump::KernelStack;
 use blackbox_core::dump::{Dump, DumpEvent, HostSnapshot, OverheadInfo, TriggerInfo};
 use blackbox_core::event::SchedSwitch;
 use blackbox_core::history::HistoryRing;
-use blackbox_core::ipc::{HookStatus, JournalStatus};
+use blackbox_core::ipc::{HookStatus, JournalStatus, MetricsStatus};
 use blackbox_core::irq::{IrqRing, IrqSample};
 use blackbox_core::journal::{Counters, SegmentHeader};
 use blackbox_core::latency::{LatencyFired, LatencyMonitor};
 use blackbox_core::lifecycle::{LifecycleEvent, LifecycleRing};
+use blackbox_core::metrics::{IrqTotals, Snapshot, StreamCounters, KNOWN_REASONS};
 use blackbox_core::oom::{OomFired, OomMonitor};
 use blackbox_core::psi::{PressureMonitor, PsiSnapshot, TriggerFired};
 use blackbox_core::stacks::{StackTable, Symbols};
 use blackbox_core::{collect as collect_host, uptime_ns};
 use nix::time::{clock_gettime, ClockId};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -71,6 +73,14 @@ pub struct Runtime {
     journal: Option<JournalStatus>,
     /// The post-dump hook's counters, when `[hook]` is configured.
     hook: Option<HookStatus>,
+    /// Dump attempts by trigger reason, for `[metrics]`.
+    triggers: BTreeMap<String, u64>,
+    dumps_written: u64,
+    dumps_failed: u64,
+    /// Interrupt time of every sample since start, for `[metrics]`.
+    irq_totals: IrqTotals,
+    /// Last report from the metrics thread, when `[metrics]` is enabled.
+    metrics: Option<MetricsStatus>,
 }
 
 /// How far the journal thread has read each stream, as ring push counts.
@@ -324,7 +334,80 @@ impl Runtime {
             stacks_compacted_ns: None,
             journal: None,
             hook,
+            triggers: KNOWN_REASONS.iter().map(|r| (r.to_string(), 0)).collect(),
+            dumps_written: 0,
+            dumps_failed: 0,
+            irq_totals: IrqTotals::default(),
+            metrics: None,
         }
+    }
+
+    /// Copy out the numbers `[metrics]` reports, and the run-queue waits in
+    /// the window (percentiles are computed after the lock is released).
+    pub fn metrics_snapshot(&self) -> (Snapshot, Option<Vec<u64>>) {
+        let waits = self.runq_measured.then(|| {
+            self.history
+                .iter()
+                .filter_map(SchedSwitch::runq_wait_ns)
+                .collect()
+        });
+        let mut streams = vec![
+            StreamCounters {
+                stream: "sched",
+                recorded: self.history.pushed(),
+                evicted: self.history.evicted(),
+                kernel_drops: self.kernel_drops,
+            },
+            StreamCounters {
+                stream: "lifecycle",
+                recorded: self.lifecycle.pushed(),
+                evicted: self.lifecycle.evicted(),
+                kernel_drops: self.lifecycle_kernel_drops,
+            },
+        ];
+        if self.config.bpf.block_io {
+            streams.push(StreamCounters {
+                stream: "block_io",
+                recorded: self.block_io.pushed(),
+                evicted: self.block_io.evicted(),
+                kernel_drops: self.block_io_kernel_drops,
+            });
+        }
+        let snapshot = Snapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            start_time_unix_s: self
+                .start_time
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            bpf_attached: self.bpf_attached,
+            runq: None,
+            streams,
+            triggers: self.triggers.clone(),
+            dumps_written: self.dumps_written,
+            dumps_failed: self.dumps_failed,
+            stacks_dropped: self.config.bpf.stacks.then_some(self.stacks.dropped),
+            journal: self.journal.clone(),
+            irq: self.irq_active.then(|| self.irq_totals.clone()),
+        };
+        (snapshot, waits)
+    }
+
+    /// Count a dump attempt for `reason`, before it is written.
+    pub fn note_dump_attempt(&mut self, reason: &str) {
+        *self.triggers.entry(reason.to_string()).or_default() += 1;
+    }
+
+    pub fn note_dump_failed(&mut self) {
+        self.dumps_failed += 1;
+    }
+
+    pub fn set_metrics_status(&mut self, status: MetricsStatus) {
+        self.metrics = Some(status);
+    }
+
+    pub fn metrics_status(&self) -> Option<&MetricsStatus> {
+        self.metrics.as_ref()
     }
 
     /// Copy out what was recorded since `cursor` and advance it. A plain
@@ -438,6 +521,7 @@ impl Runtime {
     }
 
     pub fn record_irq(&mut self, sample: IrqSample) {
+        self.irq_totals.add(&sample);
         self.irq.push(sample);
     }
 
@@ -720,6 +804,7 @@ impl Runtime {
 
     /// Record that a dump was just written, for the status readout.
     pub fn note_trigger(&mut self, dump: &Dump) {
+        self.dumps_written += 1;
         // Manual and automatic writes run concurrently and can finish in
         // reverse order. Status should describe the latest capture.
         if self
@@ -1569,6 +1654,35 @@ mod tests {
         let mapped = dump.unix_ns(mono_now);
         let diff = mapped.abs_diff(dump.generated_unix_ns);
         assert!(diff < 1_000_000_000, "off by {diff}ns");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metrics_snapshot_counts_every_dump_and_reads_the_window() {
+        let dir = scratch("metrics");
+        let mut rt = runtime_in(&dir, None);
+        for i in 0..10u64 {
+            rt.record_switch(
+                SchedSwitch::new(i, 0, 1, 2, 0, b"a", b"b").with_runq(1_000 * (i as u32 + 1)),
+            );
+        }
+        let (snap, waits) = rt.metrics_snapshot();
+        assert_eq!(waits, None, "not measured: no waits copied");
+        assert_eq!(snap.streams[0].recorded, 10);
+        assert_eq!(snap.triggers.get("psi_io"), Some(&0));
+        assert_eq!(snap.stacks_dropped, None);
+        assert_eq!(snap.irq, None);
+
+        rt.set_runq_measured(true);
+        rt.note_dump_attempt("manual");
+        rt.dump_to(None).unwrap();
+        rt.note_dump_attempt("oom");
+        rt.note_dump_failed();
+        let (snap, waits) = rt.metrics_snapshot();
+        assert_eq!(waits.map(|w| w.len()), Some(10));
+        assert_eq!(snap.triggers.get("manual"), Some(&1));
+        assert_eq!(snap.triggers.get("oom"), Some(&1));
+        assert_eq!((snap.dumps_written, snap.dumps_failed), (1, 1));
         let _ = fs::remove_dir_all(&dir);
     }
 }

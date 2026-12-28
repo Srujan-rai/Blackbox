@@ -96,6 +96,9 @@ pub struct StatusInfo {
     /// The post-dump hook (`[hook]`), when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<Box<HookStatus>>,
+    /// The node_exporter textfile (`[metrics]`), when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Box<MetricsStatus>>,
 }
 
 /// The post-dump hook's configuration and what its runs did.
@@ -128,6 +131,23 @@ pub struct HookStatus {
     /// When the last run ended (unix ns).
     #[serde(default)]
     pub last_unix_ns: Option<u64>,
+}
+
+/// What the metrics thread last reported.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetricsStatus {
+    pub textfile: String,
+    pub interval_ms: u64,
+    /// Wall-clock nanoseconds of the last successful write.
+    #[serde(default)]
+    pub last_write_unix_ns: Option<u64>,
+    #[serde(default)]
+    pub writes: u64,
+    #[serde(default)]
+    pub writes_failed: u64,
+    /// The current failure, cleared by the next successful write.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// What the journal thread last reported.
@@ -250,6 +270,11 @@ mod tests {
                     last_outcome: Some("exited with status 3".into()),
                     ..Default::default()
                 })),
+                metrics: Some(Box::new(MetricsStatus {
+                    textfile: "/var/lib/blackbox/metrics/blackbox.prom".into(),
+                    writes: 3,
+                    ..Default::default()
+                })),
             }
             .into(),
         );
@@ -262,6 +287,7 @@ mod tests {
                 let hook = s.hook.as_deref().unwrap();
                 assert_eq!((hook.runs, hook.failures), (2, 1));
                 assert_eq!(hook.command, ["/usr/local/bin/ship"]);
+                assert_eq!(s.metrics.as_deref().map(|m| m.writes), Some(3));
                 assert_eq!(s.pid, Some(42));
                 assert_eq!(s.switch_span_ns, Some(250_000_000));
                 assert_eq!(s.events_dropped_kernel, 1);

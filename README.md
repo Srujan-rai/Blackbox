@@ -84,6 +84,9 @@ longest scheduler delays
   enabled the window is also appended to disk within a fixed budget, and
   `blackbox recover` rebuilds the last window after a `kill -9` or a reboot,
   with no daemon running.
+- **Graphs and alerts.** [`[metrics]`](docs/configuration.md#metrics) writes
+  kernel drops, triggers and run-queue p50/p90/p99 for node_exporter's
+  textfile collector.
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with
   hysteresis (no dump storms), an OOM-kill trigger, an optional run-queue
   latency trigger, or `blackbox dump` on demand.

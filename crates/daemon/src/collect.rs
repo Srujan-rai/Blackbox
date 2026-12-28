@@ -95,15 +95,20 @@ fn write_dump(
     let (capture, dump_cfg) = {
         let mut rt = lock_runtime(runtime);
         rt.expire_history();
+        rt.note_dump_attempt(reason);
         (rt.capture(reason, detail), rt.config().dump.clone())
     };
     let mut dump = capture.into_dump();
     if dump.cgroups_recorded {
         dump.cgroups = crate::cgroupfs::names(&dump.cgroup_ids());
     }
-    let path = persist(&dump_cfg, &dump, requested)?;
-    lock_runtime(runtime).note_trigger(&dump);
-    Ok(path)
+    let written = persist(&dump_cfg, &dump, requested);
+    let mut rt = lock_runtime(runtime);
+    match &written {
+        Ok(_) => rt.note_trigger(&dump),
+        Err(_) => rt.note_dump_failed(),
+    }
+    written
 }
 
 /// How often the kernel-side drop counters are read. They only matter for

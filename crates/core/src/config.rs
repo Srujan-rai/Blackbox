@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::history::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_SECONDS};
 use crate::hook::HookConfig;
 use crate::latency::{LatencyConfig, MAX_P99_MS};
+use crate::metrics::MetricsConfig;
 use crate::psi::{AvgWindow, PressureTrigger, Resource};
 
 /// Default configuration file location.
@@ -42,6 +43,7 @@ pub struct Config {
     pub ipc: IpcConfig,
     pub journal: JournalConfig,
     pub hook: HookConfig,
+    pub metrics: MetricsConfig,
 }
 
 /// Smallest and largest `[journal].segment_bytes`.
@@ -674,6 +676,7 @@ impl Config {
         // The program file itself is checked by the daemon, which knows its
         // own uid (`hook::check_program`).
         self.hook.validate().map_err(ConfigError::Invalid)?;
+        self.metrics.validate().map_err(ConfigError::Invalid)?;
         Ok(())
     }
 
@@ -1216,5 +1219,26 @@ mod tests {
         let cfg = Config::from_toml("[bpf]\nfilter_pids = [0, 42]\n").unwrap();
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("idle task"), "got: {err}");
+    }
+
+    #[test]
+    fn metrics_are_off_by_default_and_validated() {
+        assert!(!Config::default().metrics.enabled());
+        let c = Config::from_toml(
+            "[metrics]\ntextfile = \"/var/lib/node_exporter/textfile_collector/blackbox.prom\"\n",
+        )
+        .unwrap();
+        assert!(c.metrics.enabled());
+        assert_eq!(c.metrics.interval_ms, 15_000);
+        assert!(c.validate().is_ok());
+        assert!(Config::from_toml("[metrics]\npath = \"/x.prom\"\n").is_err());
+        let c = Config::from_toml("[metrics]\ninterval_ms = 10\n").unwrap();
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("interval_ms"));
+        let c = Config::from_toml("[metrics]\ntextfile = \"/x/blackbox.txt\"\n").unwrap();
+        assert!(c.validate().unwrap_err().to_string().contains(".prom"));
     }
 }

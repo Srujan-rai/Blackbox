@@ -366,6 +366,7 @@ fn handle_client(
                     hook: rt
                         .hook_status()
                         .map(|h| Box::new(hook_status_for(h, privileged))),
+                    metrics: rt.metrics_status().cloned().map(Box::new),
                 }
                 .into(),
             )
@@ -744,6 +745,9 @@ fn main() -> anyhow::Result<()> {
     })?);
     if let Some(journal) = blackboxd::journal::spawn(&runtime)? {
         workers.push(journal);
+    }
+    if let Some(metrics) = blackboxd::metrics::spawn(&runtime)? {
+        workers.push(metrics);
     }
 
     // PID file, best-effort: writing it needs a writable /run, which a

@@ -83,6 +83,12 @@ thread per control connection.
    then names stacks, cgroups and devices, encodes, appends and
    `fdatasync`s with the lock released. See [The journal](#the-journal).
 
+5. **Metrics thread** (optional, `[metrics]`) — every `interval_ms` copies
+   the lifetime counters and the window's run-queue waits out of the
+   runtime, then computes percentiles, formats the textfile
+   (`blackbox_core::metrics`) and replaces it atomically with the lock
+   released.
+
 The collector reuses its batch buffers. Status and capture expire both
 streams against the monotonic clock, including during quiet periods. A dump
 copies the retained data under the runtime lock, then sorts it and streams

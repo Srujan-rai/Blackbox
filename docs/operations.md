@@ -333,6 +333,63 @@ directory. The hook's output is logged with control characters escaped,
 and a hook still running at `timeout_ms` is killed with everything it
 started.
 
+## Metrics
+
+`[metrics]` ([configuration](configuration.md#metrics)) writes a file for
+node_exporter's textfile collector; node_exporter serves it with its own
+metrics, so Blackbox itself still opens no network socket.
+
+Under the systemd unit the daemon can only write below `/var/lib/blackbox`,
+so give it node_exporter's textfile directory. With the common
+`/var/lib/node_exporter/textfile_collector`:
+
+```sh
+# Sticky and group-writable: blackbox may add its file, but neither it nor
+# anyone else in the group can rename or delete other users' files.
+sudo install -d -o root -g blackbox -m 1775 /var/lib/node_exporter/textfile_collector
+sudo systemctl edit blackboxd
+#   [Service]
+#   ReadWritePaths=/var/lib/node_exporter/textfile_collector
+```
+
+```toml
+# /etc/blackbox/config.toml
+[metrics]
+textfile = "/var/lib/node_exporter/textfile_collector/blackbox.prom"
+interval_ms = 15000
+```
+
+Then `sudo systemctl restart blackboxd`; `blackbox status` shows a
+`metrics` line with the time of the last write, and node_exporter must run
+with `--collector.textfile.directory=/var/lib/node_exporter/textfile_collector`.
+The directory may belong to any user but must not be writable by group or
+others unless it is sticky, and every directory above it must belong to root
+or `blackbox` and not be group- or other-writable unless sticky; the daemon
+refuses anything else. Alternatively keep the file in the daemon's own state
+directory (`textfile = "/var/lib/blackbox/metrics/blackbox.prom"`, created
+`0755`) and point `--collector.textfile.directory` there.
+
+Useful queries and alerts:
+
+```promql
+# Kernel ring buffer drops: the recording has gaps.
+increase(blackbox_kernel_drops_total[5m]) > 0
+# Collection stopped, or the daemon is down (a clean stop removes the file;
+# a crash leaves it behind, so also watch its age).
+blackbox_bpf_attached == 0
+absent(blackbox_bpf_attached)
+time() - node_textfile_mtime_seconds{file=~".*blackbox.prom"} > 120
+# Incidents per reason, and dumps that failed to write.
+increase(blackbox_triggers_total[1h])
+increase(blackbox_dump_failures_total[1h]) > 0
+# Run-queue latency over the history window.
+blackbox_runq_latency_seconds{quantile="0.99"}
+```
+
+The percentiles describe the window at the moment of the write, not the
+whole interval since the previous one; graph `max_over_time` of them for a
+per-scrape-interval worst case.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
@@ -354,6 +411,8 @@ started.
 | `status` shows the journal `FAILING` | The journal directory is unwritable or the disk is full. Recording continues in memory, the journal retries every flush, and on a full disk it deletes its oldest segment and lowers its budget to what fitted. Free space or fix the directory; the line clears on the next successful flush. |
 | `status` shows the hook `not run: ...` | The program file failed its checks before that run: it, or a directory above it, became writable by group or others or changed owner. Fix the permissions; the next dump runs it again. |
 | `status` shows hook runs `skipped while busy` | Dumps finished while the previous hook still ran. Make the hook quicker (hand the path on instead of uploading), or lower `timeout_ms`. |
+
+| `status` shows the metrics file `FAILING` | Usually the directory: missing write access for the daemon's user (under the unit, a `ReadWritePaths=` drop-in is needed outside `/var/lib/blackbox`), writable by group or others without the sticky bit, a symlink, or an ancestor that belongs to another user or is group- or other-writable. Recording continues; the write is retried every interval. See [Metrics](#metrics). |
 | `status` shows `records missed` | Records left the in-memory window before a flush copied them. Lower `flush_interval_ms` or raise `max_events`. |
 | `blackbox stop` fails because the daemon is unreachable | The daemon is already down (confirmed by `blackbox status`), or only reachable on a socket path this CLI cannot see. It is not running — no cleanup is needed. |
 
