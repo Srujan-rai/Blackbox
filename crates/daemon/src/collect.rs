@@ -20,7 +20,7 @@ use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags};
 use std::os::fd::AsFd;
 
-use crate::bpf::{describe_failure, load_scoped, set_cgroup_filter, CgroupMode, Loaded};
+use crate::bpf::{describe_failure, load_scoped, set_cgroup_filter, CgroupMode, Loaded, Sources};
 use crate::runtime::{persist, Runtime};
 
 /// What the IPC thread and both workers share.
@@ -109,6 +109,10 @@ const COALESCE: Duration = Duration::from_millis(10);
 /// service is recorded again at most this long after its new cgroup appears.
 const CGROUP_REFRESH: Duration = Duration::from_millis(500);
 
+/// How often interrupt time is sampled (`[bpf].irq`): the resolution of the
+/// report's peak column and of the Perfetto counters.
+const IRQ_SAMPLE: Duration = Duration::from_millis(250);
+
 /// Record which configured cgroup paths do not exist, for `status`. Only
 /// takes the lock when the answer changed.
 fn note_missing_cgroups(runtime: &SharedRuntime, missing: &[String]) {
@@ -166,14 +170,18 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         drops,
         runq,
         mut block,
+        irq,
     } = match load_scoped(
         &object,
         filter_pids,
         &cfg.filter_tgids,
         mode,
-        cfg.cmdlines,
-        stacks,
-        cfg.block_io,
+        Sources {
+            cmdlines: cfg.cmdlines,
+            stacks,
+            block_io: cfg.block_io,
+            irq: cfg.irq,
+        },
     ) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -188,6 +196,7 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         rt.set_bpf_status(true, None);
         rt.set_runq_measured(runq);
         rt.set_block_io_active(block.is_some());
+        rt.set_irq_active(irq.is_some());
         rt.latency_enabled()
     };
     if !runq {
@@ -226,6 +235,12 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     if block.is_some() {
         eprintln!("blackboxd: recording block I/O latency");
     }
+    if irq.is_some() {
+        eprintln!("blackboxd: sampling interrupt time every {IRQ_SAMPLE:?}");
+    }
+    // The previous reading and when it was taken; the first one is only a
+    // baseline, since counters started before this daemon could too.
+    let mut irq_last: Option<(u64, Vec<blackbox_core::irq::Counters>)> = None;
     if cgroups && !crate::cgroupfs::v2_mounted() {
         eprintln!(
             "blackboxd: no cgroup2 mount found; every task will be reported in the \
@@ -414,6 +429,21 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
 
         backlog =
             switches_read == MAX_BATCH || lifecycle_read == MAX_BATCH || block_read == MAX_BATCH;
+
+        if let Some(map) = irq.as_ref() {
+            let now = crate::runtime::monotonic_now();
+            let due = irq_last
+                .as_ref()
+                .is_none_or(|(at, _)| now.saturating_sub(*at) >= IRQ_SAMPLE.as_nanos() as u64);
+            if due {
+                let counters = crate::bpf::read_irq(map);
+                if let Some((at, before)) = irq_last.take() {
+                    let sample = blackbox_core::irq::sample(now, now - at, &before, &counters);
+                    lock_runtime(&runtime).record_irq(sample);
+                }
+                irq_last = Some((now, counters));
+            }
+        }
 
         if let Some(drops) = drops.as_ref() {
             if last_drop_read.elapsed() >= DROP_REFRESH {

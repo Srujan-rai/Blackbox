@@ -26,6 +26,8 @@ pub struct Loaded {
     /// Completed block requests (`[bpf].block_io`), or `None` when not
     /// requested or the block tracepoints could not be used.
     pub block: Option<RingBuf<MapData>>,
+    /// Cumulative per-CPU interrupt time (`[bpf].irq`), or `None`.
+    pub irq: Option<PerCpuArray<MapData, u64>>,
 }
 
 /// Slots in the BPF `DROPS` per-CPU array; mirrors the BPF crate.
@@ -76,9 +78,7 @@ pub fn load_and_attach(bpf_obj: &Path, filter_pids: &[u32]) -> Result<Loaded> {
         filter_pids,
         &[],
         CgroupMode::Off,
-        false,
-        false,
-        false,
+        Sources::default(),
     )
 }
 
@@ -120,6 +120,15 @@ pub fn set_cgroup_filter(ebpf: &mut Ebpf, old: &[u64], new: &[u64], generation: 
     Ok(())
 }
 
+/// The opt-in data sources of `[bpf]`, each off by default.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Sources {
+    pub cmdlines: bool,
+    pub stacks: bool,
+    pub block_io: bool,
+    pub irq: bool,
+}
+
 /// Like [`load_and_attach`], for process scope and cgroup recording. Either
 /// uses the raw-tracepoint programs, which see both tasks' `task_struct`.
 pub(crate) fn load_scoped(
@@ -127,10 +136,14 @@ pub(crate) fn load_scoped(
     filter_pids: &[u32],
     filter_tgids: &[u32],
     cgroups: CgroupMode,
-    cmdlines: bool,
-    stacks: bool,
-    block_io: bool,
+    sources: Sources,
 ) -> Result<Loaded> {
+    let Sources {
+        cmdlines,
+        stacks,
+        block_io,
+        irq,
+    } = sources;
     let mut ebpf =
         aya::Ebpf::load_file(bpf_obj).with_context(|| format!("loading {}", bpf_obj.display()))?;
     // The aya-log reader is optional and must not fail the load. Our BPF
@@ -237,6 +250,7 @@ pub(crate) fn load_scoped(
     };
 
     let block = block_io && attach_block_io(&mut ebpf);
+    let irq = irq && attach_irq(&mut ebpf);
 
     let events_map = ebpf
         .take_map("EVENTS")
@@ -265,6 +279,12 @@ pub(crate) fn load_scoped(
     } else {
         None
     };
+    let irq = if irq {
+        ebpf.take_map("IRQ_TIME")
+            .and_then(|m| PerCpuArray::try_from(m).ok())
+    } else {
+        None
+    };
     Ok(Loaded {
         ebpf,
         events: ringbuf,
@@ -272,7 +292,53 @@ pub(crate) fn load_scoped(
         drops,
         runq,
         block,
+        irq,
     })
+}
+
+/// Enable and attach the interrupt-time programs. Best-effort, like block
+/// I/O: on failure the daemon logs why and records everything else.
+fn attach_irq(ebpf: &mut Ebpf) -> bool {
+    let attached = ebpf
+        .map_mut("IRQ_ON")
+        .ok_or_else(|| anyhow!("the BPF object predates interrupt time"))
+        .and_then(|map| Ok(Array::<_, u32>::try_from(map)?.set(0, 1, 0)?))
+        .and_then(|()| {
+            for event in [
+                "irq_handler_entry",
+                "irq_handler_exit",
+                "softirq_entry",
+                "softirq_exit",
+            ] {
+                attach_required(ebpf, event, "irq", event)?;
+            }
+            Ok(())
+        });
+    match attached {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("blackboxd: interrupt time not recorded: {err:#}");
+            false
+        }
+    }
+}
+
+/// Read every CPU's cumulative interrupt counters. A slot that fails to
+/// read leaves zeros, which the next sample's difference absorbs.
+pub fn read_irq(map: &PerCpuArray<MapData, u64>) -> Vec<blackbox_core::irq::Counters> {
+    let mut cpus: Vec<blackbox_core::irq::Counters> = Vec::new();
+    for slot in 0..blackbox_core::irq::SLOTS {
+        let Ok(values) = map.get(&(slot as u32), 0) else {
+            continue;
+        };
+        if cpus.len() < values.len() {
+            cpus.resize(values.len(), [0; blackbox_core::irq::SLOTS]);
+        }
+        for (cpu, v) in values.iter().enumerate() {
+            cpus[cpu][slot] = *v;
+        }
+    }
+    cpus
 }
 
 /// Configure and attach the block I/O programs. Best-effort: on failure the

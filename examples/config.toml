@@ -91,6 +91,10 @@ timestamped_names = true
 # above do not apply to it.
 # block_io = false
 
+# Sample how much of each CPU went to device interrupt handlers and to each
+# softirq vector, every 250 ms. CPU-wide: the filters above do not apply.
+# irq = false
+
 [ipc]
 # Whether `blackbox dump` and `blackbox stop` require the daemon's owner or
 # root. Access is checked per request via SO_PEERCRED on the control socket

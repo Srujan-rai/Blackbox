@@ -70,6 +70,9 @@ daemon parses its offset from `block_rq_complete`'s format into
 `BLOCK_LAYOUT` and the program copies its first 8 bytes. Without a
 readable format file block I/O is not recorded.
 
+`softirq_exit` (`[bpf].irq`) reads only `vec`, a `u32` at 8 on every tested
+kernel; the handler events are timed without reading their records.
+
 The `DROPS` counter and the run-queue wait use `wrapping_add` /
 `saturating_sub` and explicit clamps, never `+=` or `-`: the BPF profile has
 overflow checks on, and a checked operation drags in a panic path the verifier

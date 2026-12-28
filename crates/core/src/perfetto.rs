@@ -296,6 +296,33 @@ impl Serialize for TraceEvents<'_> {
             }))?;
         }
 
+        // Interrupt time as one counter track per CPU, in percent of the
+        // interval, set at the start of each interval. A CPU missing from a
+        // sample had none, so it reads 0 rather than holding its last value.
+        let irq_cpus: std::collections::BTreeSet<u32> = dump
+            .irq
+            .iter()
+            .flat_map(|s| s.cpus.iter().map(|c| c.cpu))
+            .collect();
+        for sample in &dump.irq {
+            let start = sample.ts_ns.saturating_sub(sample.interval_ns);
+            for &cpu in &irq_cpus {
+                let c = sample.cpus.iter().find(|c| c.cpu == cpu);
+                let pct = |ns: u64| 100.0 * ns as f64 / sample.interval_ns as f64;
+                events.serialize_element(&json!({
+                    "name": format!("interrupt time cpu {cpu} (%)"),
+                    "cat": "irq",
+                    "ph": "C",
+                    "ts": ns_to_us(start.saturating_sub(base_ns)),
+                    "pid": 0,
+                    "args": {
+                        "hardirq": c.map_or(0.0, |c| pct(c.hardirq_ns)),
+                        "softirq": c.map_or(0.0, |c| pct(c.softirq_total())),
+                    },
+                }))?;
+            }
+        }
+
         // Mark where the trigger fired, so the export is self-locating.
         events.serialize_element(&json!({
             "name": format!("trigger: {}", dump.trigger.reason),
@@ -373,6 +400,45 @@ mod tests {
 
     fn parse(s: &str) -> Value {
         serde_json::from_str(s).expect("valid JSON")
+    }
+
+    #[test]
+    fn interrupt_time_becomes_counter_tracks() {
+        let mut d = sample();
+        d.irq_recorded = true;
+        let mut busy = crate::irq::IrqCpu {
+            cpu: 2,
+            hardirq_ns: 25_000_000,
+            ..Default::default()
+        };
+        busy.softirq_ns[1] = 50_000_000;
+        d.irq = vec![
+            crate::irq::IrqSample {
+                ts_ns: d.window.start_monotonic_ns + 250_000_000,
+                interval_ns: 250_000_000,
+                cpus: vec![busy],
+            },
+            crate::irq::IrqSample {
+                ts_ns: d.window.start_monotonic_ns + 500_000_000,
+                interval_ns: 250_000_000,
+                cpus: vec![],
+            },
+        ];
+        let v: Value = serde_json::from_str(&to_chrome_json(&d).unwrap()).unwrap();
+        let counters: Vec<_> = v["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["ph"] == "C")
+            .collect();
+        assert_eq!(counters.len(), 2);
+        assert_eq!(counters[0]["name"], "interrupt time cpu 2 (%)");
+        assert_eq!(counters[0]["args"]["hardirq"], 10.0);
+        assert_eq!(counters[0]["args"]["softirq"], 20.0);
+        assert_eq!(
+            counters[1]["args"]["softirq"], 0.0,
+            "a quiet interval reads 0"
+        );
     }
 
     #[test]

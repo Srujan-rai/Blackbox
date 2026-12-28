@@ -54,6 +54,9 @@ pub fn render_report_with(dump: &Dump, opts: ReportOptions) -> String {
     if dump.block_io_recorded {
         block_io_table(&mut out, dump);
     }
+    if dump.irq_recorded {
+        irq_table(&mut out, dump, opts);
+    }
     lifecycle_section(&mut out, dump, opts);
     if opts.per_cpu {
         per_cpu_table(&mut out, &slices, filtered);
@@ -568,6 +571,66 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
 
 /// Per kernel stack: blocked ns, sleeps, and blocked ns per (tgid, pid, comm).
 type ByStack<'a> = HashMap<u32, (u64, u64, HashMap<(u32, u32, &'a str), u64>)>;
+
+/// Interrupt time per CPU over the window, with its worst interval.
+fn irq_table(out: &mut String, dump: &Dump, opts: ReportOptions) {
+    #[derive(Default)]
+    struct Row {
+        total: crate::irq::IrqCpu,
+        /// Highest share of one interval, and when it ended.
+        peak: f64,
+        peak_ts: u64,
+    }
+    rule(out, "interrupt time");
+    let span: u64 = dump.irq.iter().map(|s| s.interval_ns).sum();
+    out.push_str("  share of each cpu spent in device interrupt handlers and softirqs\n\n");
+    let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
+    for sample in &dump.irq {
+        for c in &sample.cpus {
+            let row = rows.entry(c.cpu).or_default();
+            row.total.cpu = c.cpu;
+            row.total.hardirq_ns += c.hardirq_ns;
+            for (sum, ns) in row.total.softirq_ns.iter_mut().zip(c.softirq_ns) {
+                *sum += ns;
+            }
+            let share = c.total() as f64 / sample.interval_ns as f64;
+            if share > row.peak {
+                row.peak = share;
+                row.peak_ts = sample.ts_ns;
+            }
+        }
+    }
+    if rows.is_empty() || span == 0 {
+        out.push_str("  none recorded\n\n");
+        return;
+    }
+    let pct = |ns: u64| 100.0 * ns as f64 / span as f64;
+    let mut rows: Vec<Row> = rows.into_values().collect();
+    rows.sort_unstable_by_key(|r| (Reverse(r.total.total()), r.total.cpu));
+    out.push_str(&format!(
+        "  {:>5} {:>8} {:>8}  {:<16} {:>9}  {}\n",
+        "cpu", "hardirq", "softirq", "busiest softirq", "peak", "peak at"
+    ));
+    for row in rows.into_iter().take(opts.top) {
+        let busiest = row
+            .total
+            .busiest_softirq()
+            .map(|(name, ns)| format!("{name} {:.1}%", pct(ns)))
+            .unwrap_or_else(|| "-".into());
+        let interval = dump.irq.first().map_or(0, |s| s.interval_ns);
+        out.push_str(&format!(
+            "  {:>5} {:>7.1}% {:>7.1}%  {:<16} {:>8.1}%  {} ({} interval)\n",
+            row.total.cpu,
+            pct(row.total.hardirq_ns),
+            pct(row.total.softirq_total()),
+            busiest,
+            row.peak * 100.0,
+            format_wall(dump.unix_ns(row.peak_ts)),
+            fmt_dur(interval),
+        ));
+    }
+    out.push('\n');
+}
 
 /// Block I/O latency per device and operation.
 fn block_io_table(out: &mut String, dump: &Dump) {
@@ -1484,6 +1547,54 @@ mod tests {
         d.block_devices.clear();
         assert!(render_report(&d).contains("259:1"));
         assert!(!render_report(&dump(vec![], NS)).contains("block i/o"));
+    }
+
+    #[test]
+    fn interrupt_time_is_summarised_per_cpu_with_its_peak() {
+        use crate::irq::{IrqCpu, IrqSample};
+        let cpu = |cpu, hard, net_rx| {
+            let mut c = IrqCpu {
+                cpu,
+                hardirq_ns: hard,
+                ..Default::default()
+            };
+            c.softirq_ns[3] = net_rx;
+            c
+        };
+        let mut d = dump(vec![], 10 * NS);
+        d.irq_recorded = true;
+        d.irq = vec![
+            IrqSample {
+                ts_ns: NS,
+                interval_ns: NS / 4,
+                cpus: vec![cpu(0, 0, NS / 100), cpu(3, NS / 40, NS / 20)],
+            },
+            IrqSample {
+                ts_ns: NS + NS / 4,
+                interval_ns: NS / 4,
+                cpus: vec![cpu(3, 0, NS / 200)],
+            },
+        ];
+        d.validate().unwrap();
+        let r = render_report(&d);
+        let table = section(&r, "interrupt time", "process lifecycle");
+        let lines: Vec<_> = table.lines().filter(|l| l.contains('%')).collect();
+        // cpu 3: 25ms hardirq of 500ms = 5%, 55ms NET_RX = 11%, peak 30%.
+        assert!(
+            lines[0]
+                .trim_start()
+                .starts_with("3     5.0%    11.0%  NET_RX 11.0%"),
+            "{table}"
+        );
+        assert!(
+            lines[0].contains("30.0%") && lines[0].contains("250.0ms interval"),
+            "{table}"
+        );
+        assert!(
+            lines[1].trim_start().starts_with("0     0.0%     2.0%"),
+            "{table}"
+        );
+        assert!(!render_report(&dump(vec![], NS)).contains("interrupt time"));
     }
 
     #[test]

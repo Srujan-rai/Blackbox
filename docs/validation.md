@@ -71,6 +71,11 @@ the dump must name the two live cgroups and the root, keep the removed one
 as an ID without a path, and stay schema 3 with no thread groups. The
 report and Perfetto must show the paths.
 
+The interrupt-time test enables `irq` on an idle guest for 1.5 s and
+requires at least four samples of 0.2 to 1 s, some softirq time (timer, RCU
+and scheduler softirqs run even when idle), no CPU above 100% of an
+interval, and the table in the report.
+
 The block I/O test attaches a loop device to a tmpfs file (loading Debian
 6.1's `loop.ko`, which the VM script copies from the kernel package),
 enables `block_io`, and writes then reads 64 blocks with `O_DIRECT`. Every

@@ -365,8 +365,40 @@ def block_io():
     print("Block I/O passed:", len(reads), "reads and", len(writes), "writes on loop0")
 
 
+def irq_time():
+    # Even an idle guest runs timer, RCU and scheduler softirqs: samples must
+    # arrive every ~250 ms with some softirq time and no CPU above 100%.
+    config = Path("/tmp/irq.toml")
+    config.write_text("[bpf]\nirq = true\n")
+    with recording("--config", config) as status:
+        assert "interrupts      time per cpu sampled" in status, status
+        end = time.time() + 1.5
+        while time.time() < end:
+            sum(range(20000))
+            time.sleep(0.001)
+        path = "/tmp/irq.json"
+        cli("dump", "-o", path)
+    dump = json.loads(Path(path).read_text())
+    assert dump["irq_recorded"], "interrupt time not recorded"
+    samples = dump["irq"]
+    assert len(samples) >= 4, samples
+    for s in samples:
+        assert 0.2e9 <= s["interval_ns"] <= 1e9, s["interval_ns"]
+        for c in s["cpus"]:
+            spent = c["hardirq_ns"] + sum(c["softirq_ns"])
+            assert spent <= s["interval_ns"] * 1.05, (c, s["interval_ns"])
+    soft = sum(sum(c["softirq_ns"]) for s in samples for c in s["cpus"])
+    hard = sum(c["hardirq_ns"] for s in samples for c in s["cpus"])
+    assert soft > 0, "no softirq time at all"
+    report = cli("report", path)
+    section = report.split("interrupt time")[1].split("\n\n\n")[0]
+    print("\n".join(section.splitlines()[:8]))
+    print(f"Interrupt time passed: {len(samples)} samples, softirq {soft} ns, hardirq {hard} ns")
+
+
 smoke()
 if mode == "smoke":
+    irq_time()
     block_io()
     stacks()
     cmdlines()
