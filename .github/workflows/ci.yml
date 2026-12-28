@@ -148,7 +148,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends rpm
-          cargo install --locked cargo-deb cargo-generate-rpm
+          # Same versions as release.yml.
+          cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
       - name: Build packages
         run: |
           # Artifacts lose the executable bit.

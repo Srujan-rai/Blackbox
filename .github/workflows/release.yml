@@ -11,23 +11,32 @@ on:
         required: false
         type: string
 
-# Needed to create the GitHub Release and upload assets.
+# Read-only by default. Only the publish job, which runs no build tools,
+# gets contents: write to create the GitHub Release.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   BPF_LINKER_VERSION: v0.11.1
+  CARGO_DEB_VERSION: 3.8.0
+  CARGO_GENERATE_RPM_VERSION: 0.21.1
 
 jobs:
-  release:
-    name: Build and publish release
+  build:
+    name: Build and package
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      root: ${{ steps.package.outputs.root }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Determine version
         id: version
@@ -79,7 +88,9 @@ jobs:
         run: ./crates/bpf/build.sh release
 
       - name: Install packaging tools
-        run: cargo install --locked cargo-deb cargo-generate-rpm
+        run: |
+          cargo install --locked "cargo-deb@${CARGO_DEB_VERSION}" \
+            "cargo-generate-rpm@${CARGO_GENERATE_RPM_VERSION}"
 
       - name: Package release
         id: package
@@ -116,15 +127,13 @@ jobs:
             export PACKAGE_VERSION="$pkg_version"
           fi
           scripts/package.sh "$bpf_obj"
-          deb="$(cd target/package && ls *.deb)"
-          rpm="$(cd target/package && ls *.rpm)"
-          cp "target/package/$deb" "target/package/$rpm" dist/
-          ( cd dist && sha256sum "$deb" > "$deb.sha256" && sha256sum "$rpm" > "$rpm.sha256" )
+          cp target/package/*.deb target/package/*.rpm dist/
+          ( cd dist && for pkg in ./*.deb ./*.rpm; do sha256sum "${pkg#./}" > "${pkg#./}.sha256"; done )
 
-          echo "root=${root}" >> "$GITHUB_OUTPUT"
-          echo "tarball=${root}.tar.gz" >> "$GITHUB_OUTPUT"
-          echo "deb=${deb}" >> "$GITHUB_OUTPUT"
-          echo "rpm=${rpm}" >> "$GITHUB_OUTPUT"
+          {
+            echo "root=${root}"
+            echo "tarball=${root}.tar.gz"
+          } >> "$GITHUB_OUTPUT"
           ls -l dist
 
       - name: Inspect packages
@@ -133,8 +142,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends rpm
           REQUIRE_RPM=1 scripts/ci/check-packages.sh target/package
 
-      # Uploaded before the release step so a failure to publish still leaves
-      # the built tarball downloadable from the workflow run.
+      # Also the hand-off to the publish job, and a failure to publish still
+      # leaves the build downloadable from the workflow run.
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -142,21 +151,43 @@ jobs:
           path: |
             dist/${{ steps.package.outputs.tarball }}
             dist/${{ steps.package.outputs.tarball }}.sha256
-            dist/${{ steps.package.outputs.deb }}
-            dist/${{ steps.package.outputs.deb }}.sha256
-            dist/${{ steps.package.outputs.rpm }}
-            dist/${{ steps.package.outputs.rpm }}.sha256
+            dist/*.deb
+            dist/*.deb.sha256
+            dist/*.rpm
+            dist/*.rpm.sha256
             dist/blackbox-bpf.o
           if-no-files-found: error
           retention-days: 14
 
+  publish:
+    name: Publish release
+    needs: build
+    # Only create a release for a real tag, or when a tag was supplied.
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    # The only job that can write: it downloads the build job's artifact and
+    # creates the release, and checks out or builds nothing.
+    permissions:
+      contents: write
+    steps:
+      - name: Download build
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.root }}
+          path: dist
+
+      - name: Verify checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum -c ./*.sha256
+
       - name: Publish GitHub Release
-        # Only create a release for a real tag, or when a tag was supplied.
-        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.version.outputs.version }}
-          name: ${{ steps.version.outputs.version }}
+          tag_name: ${{ needs.build.outputs.version }}
+          name: ${{ needs.build.outputs.version }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
@@ -184,10 +215,8 @@ jobs:
 
             Verify the download against the attached `.sha256` file.
           files: |
-            dist/${{ steps.package.outputs.tarball }}
-            dist/${{ steps.package.outputs.tarball }}.sha256
-            dist/${{ steps.package.outputs.deb }}
-            dist/${{ steps.package.outputs.deb }}.sha256
-            dist/${{ steps.package.outputs.rpm }}
-            dist/${{ steps.package.outputs.rpm }}.sha256
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.sha256
             dist/blackbox-bpf.o

@@ -47,8 +47,9 @@ check_listing() { # name listing(mode path per line)
 check_scripts() { # name scripts-text
     # Installing must not enable or start the service; stopping on removal
     # (`disable --now`) is fine. Comments are ignored.
-    if sed 's/#.*//' <<<"$2" | grep -v 'disable --now' \
-        | grep -Eq 'systemctl.*[[:space:]](enable|start|restart|try-restart|reenable|preset)([[:space:]]|$)'; then
+    local code
+    code="$(sed 's/#.*//' <<<"$2" | grep -v 'disable --now' || true)"
+    if grep -Eq 'systemctl.*[[:space:]](enable|start|restart|try-restart|reenable|preset)([[:space:]]|$)' <<<"$code"; then
         echo "check-packages: $1 scriptlets enable or start the service" >&2
         fail=1
     fi
@@ -83,12 +84,12 @@ if command -v rpm >/dev/null 2>&1; then
     rpm_list="$(rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm_file")"
     echo "$rpm_list"
     check_listing rpm "$rpm_list"
-    if ! rpm -qcp "$rpm_file" | grep -qxF /etc/blackbox/config.toml; then
+    if ! grep -qxF /etc/blackbox/config.toml <<<"$(rpm -qcp "$rpm_file")"; then
         echo "check-packages: rpm does not mark /etc/blackbox/config.toml as config" >&2
         fail=1
     fi
-    if ! rpm -qp --qf '[%{FILEFLAGS:fflags} %{FILENAMES}\n]' "$rpm_file" \
-        | grep -qxF 'cn /etc/blackbox/config.toml'; then
+    rpm_flags="$(rpm -qp --qf '[%{FILEFLAGS:fflags} %{FILENAMES}\n]' "$rpm_file")"
+    if ! grep -qxF 'cn /etc/blackbox/config.toml' <<<"$rpm_flags"; then
         echo "check-packages: rpm config is not %config(noreplace)" >&2
         fail=1
     fi
