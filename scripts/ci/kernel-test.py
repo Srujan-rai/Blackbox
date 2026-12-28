@@ -689,6 +689,11 @@ def capabilities_with(uid, tracefs_mode):
 
 smoke()
 if mode == "smoke":
+    # The guest's root comes from an initramfs built without root: owned by
+    # the builder and group/world writable. A real root is root's and 0755,
+    # and the journal refuses to sit below anything else.
+    os.chown("/", 0, 0)
+    os.chmod("/", 0o755)
     journal()
     capabilities()
     irq_time()

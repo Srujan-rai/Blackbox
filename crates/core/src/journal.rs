@@ -777,7 +777,12 @@ fn prepare_dir_unowned(dir: &Path) -> io::Result<Option<u32>> {
         Ok(meta) => Ok(Some(meta.uid())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = dir.parent() {
-                fs::create_dir_all(parent)?;
+                // Not group- or world-writable whatever the umask, or the
+                // next check would refuse what was just made.
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(parent)?;
             }
             fs::DirBuilder::new().mode(DIR_MODE).create(dir)?;
             Ok(None)
