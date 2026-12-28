@@ -169,9 +169,11 @@ impl Serialize for TraceEvents<'_> {
 
         // Name tracks once, in pid order, including a task whose final
         // switch-in has a wait but no time left to run in this window.
+        // Chronological, so the latest name wins: a task that exec'd is
+        // named by the program it became.
         let mut names = BTreeMap::new();
         for s in kept {
-            names.entry((s.tgid, s.pid)).or_insert(s.comm.as_str());
+            names.insert((s.tgid, s.pid), s.comm.as_str());
         }
         if self.max_slices > 0 {
             if let Some(last) = dump
@@ -400,6 +402,26 @@ mod tests {
 
     fn parse(s: &str) -> Value {
         serde_json::from_str(s).expect("valid JSON")
+    }
+
+    #[test]
+    fn a_task_that_execs_is_named_by_its_latest_comm() {
+        let mut events = vec![
+            ev(0, 0, 999, 5, 1),
+            ev(NS / 1000, 0, 5, 7, 0x100),
+            ev(2 * NS / 1000, 0, 7, 5, 1),
+        ];
+        events[0].next_comm = "sh".into();
+        events[2].next_comm = "stress".into();
+        let v = parse(&to_chrome_json(&dump_with(events, 10 * NS)).unwrap());
+        let names: Vec<&Value> = v["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["ph"] == "M" && e["tid"] == 5)
+            .map(|e| &e["args"]["name"])
+            .collect();
+        assert_eq!(names, ["stress"]);
     }
 
     #[test]

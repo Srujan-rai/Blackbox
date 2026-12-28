@@ -35,7 +35,7 @@ and reproduction steps. The release gate still requires a passing CI matrix.
 | CI job that boots kernels 5.15, 6.1, 6.8 and 7.0 in a VM, loads the object, attaches every program and checks a short dump | M |
 | Unprivileged daemon-to-CLI test (`blackboxd --no-bpf`) in CI | S |
 | Golden v1, v2 and v3 dumps from real releases; assert `report` and `--perfetto` render them. Done: `crates/cli/tests/fixtures/v{1,2,3}.json` from real captures (provenance in the fixtures README), rendered in both formats by `crates/cli/tests/golden.rs` | S |
-| Cross-check run-queue latency against `runqlat` and on-CPU time against `perf sched` on the same workload | M |
+| Cross-check run-queue latency against `runqlat` and on-CPU time against `perf sched` on the same workload. Done: the smoke VM test compares on-CPU time, run-queue waits and runs per task against the kernel's own `schedstat` on a contended workload (preemption and wakeups), because the guests have no `runqlat` or `perf`; it is tested on all four kernels under TCG, the tolerances come from measured runs, and the method is in [validation.md](validation.md#kernel-scheduler-accounting). The `runqlat` and `perf sched` comparison stays a manual KVM step (`kernel-vm.sh 7.0 compare`) | M |
 | Re-measure PID-filter overhead with `scripts/bench.sh`. Done: `filter_pids = [999999]` is one of the configurations the release pipeline benchmarks on all four kernels, each against its own untraced baseline, and the result is attached to every release; see [Release measurements](overhead.md#release-measurements) | S |
 
 Done when: every supported kernel loads the object in CI, and the latency

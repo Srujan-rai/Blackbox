@@ -254,9 +254,12 @@ fn top_consumers(out: &mut String, slices: &[OnCpuSlice], opts: ReportOptions, f
         }
     };
 
+    // Slices are chronological, so a task that exec'd is named by the
+    // program it became, not the shell it was forked as.
     let mut totals: HashMap<(u32, u32), (&str, u64)> = HashMap::new();
     for s in slices.iter().filter(|s| !s.is_idle()) {
         let e = totals.entry((s.tgid, s.pid)).or_insert((&s.comm, 0));
+        e.0 = &s.comm;
         add_ns(&mut e.1, s.duration_ns());
     }
     let mut rows: Vec<_> = totals
@@ -393,6 +396,7 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
             0u64,
             0u64,
         ));
+        t.0 = e.next_comm.as_str();
         add_ns(&mut t.1, w);
         t.2 += 1;
         t.3 = t.3.max(w);
@@ -509,12 +513,8 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
         if gap.runnable {
             runnable.push(gap);
         } else {
-            let row = totals
-                .entry((gap.tgid, gap.pid))
-                .or_insert_with(|| Blocked {
-                    comm: gap.comm,
-                    ..Default::default()
-                });
+            let row = totals.entry((gap.tgid, gap.pid)).or_default();
+            row.comm = gap.comm;
             add_ns(&mut row.total_ns, gap.duration_ns());
             if state == Some(crate::event::TASK_UNINTERRUPTIBLE) {
                 add_ns(&mut row.uninterruptible_ns, gap.duration_ns());
@@ -991,6 +991,38 @@ pub(crate) mod tests {
             assert!(r.contains("interrupt time"), "{r}");
         }
         crate::perfetto::to_chrome_json(&d).unwrap();
+    }
+
+    /// A forked shell that execs a workload switches in under the shell's
+    /// name first. Every table must show the name it ran under last, not
+    /// the one it had for its first millisecond.
+    #[test]
+    fn a_task_that_execs_is_named_by_its_latest_comm() {
+        let mut events = vec![
+            ev(0, 0, 999, 5, 1),
+            ev(NS / 1000, 0, 5, 7, 0x100),
+            ev(2 * NS / 1000, 0, 7, 5, 1),
+            ev(9 * NS, 0, 5, 7, 1),
+            ev(10 * NS, 0, 7, 5, 0),
+        ];
+        events[0].next_comm = "sh".into();
+        events[2].next_comm = "stress".into();
+        events[4].next_comm = "stress".into();
+        events[4].runq_ns = 1;
+        let mut d = dump(events, 11 * NS);
+        d.runq_measured = true;
+        let r = render_report_with(
+            &d,
+            ReportOptions {
+                top: 10,
+                per_cpu: false,
+            },
+        );
+        let rows: Vec<&str> = r.lines().filter(|l| l.contains("pid 5 ")).collect();
+        assert!(rows.len() >= 3, "{r}");
+        for row in rows {
+            assert!(row.contains(" stress"), "stale name in {row:?}\n{r}");
+        }
     }
 
     /// task1 hogs CPU 0 for 9s then is preempted while still runnable;
