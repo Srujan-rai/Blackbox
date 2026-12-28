@@ -146,14 +146,17 @@ pub(crate) fn emit_exec_args(event: &Lifecycle) -> bool {
     };
     let record = entry.as_mut_ptr();
     let task = unsafe { bpf_get_current_task() };
-    let range = read::<u64>(task, mm_off).and_then(|mm| {
-        Some((read::<u64>(mm, start_off)?, read::<u64>(mm, end_off)?))
-    });
+    let range = read::<u64>(task, mm_off)
+        .and_then(|mm| Some((read::<u64>(mm, start_off)?, read::<u64>(mm, end_off)?)));
     let (start, len) = match range {
         Some((start, end)) if end > start => (start, end - start),
         _ => (0, 0),
     };
-    let n = if len > ARGS_LEN as u64 { ARGS_LEN as u32 } else { len as u32 };
+    let n = if len > ARGS_LEN as u64 {
+        ARGS_LEN as u32
+    } else {
+        len as u32
+    };
     unsafe {
         (*record).event = *event;
         // Ring memory is not zeroed; clear it so no stale bytes reach userspace.
