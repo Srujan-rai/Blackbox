@@ -154,6 +154,73 @@ Pull request CI uploads the same smoke result lines from its kernel matrix
 and checks the script against recorded results in
 `scripts/ci/testdata/` (`scripts/ci/test_measurements.py`).
 
+## Kernel scheduler accounting
+
+The guests have neither `runqlat` nor `perf`, so the smoke test checks
+Blackbox against the kernel's own per-task accounting instead:
+`/proc/<pid>/task/<tid>/schedstat` gives on-CPU time
+(`sum_exec_runtime`), run-queue wait (`run_delay`) and times run, all
+in nanoseconds. It needs `CONFIG_SCHED_INFO`, which all four kernels have;
+the test fails if the file is missing.
+
+Three busy processes and two that run about 0.3 ms then sleep 1 ms share
+CPU 3, so both preemption and wakeup waits occur. The test process stays on
+CPU 0. It stops all five tasks with `SIGSTOP`, reads their schedstat,
+resumes them with `SIGCONT` for 2 seconds, then stops and reads them
+again. Because the tasks are neither running nor queued at either read, no
+slice or wait is cut in two at the edges. Every slice and wait in the
+interval is complete in both views. `SIGCONT` is a wakeup, so the first
+wait of each task is measured like the others.
+
+The test takes a dump, renders it with `--perfetto` (the same
+reconstruction as `blackbox report`), and compares each task:
+
+- **On-CPU time.** The sum of its `on-cpu` slices, against the change in
+  `sum_exec_runtime`.
+- **Run-queue wait.** The sum of its `runnable` slices (waits after a
+  preemption or a wakeup), against the change in `run_delay`.
+- **Switch-ins.** Switches to the task, against the change in the third
+  field.
+
+The tools place a switch slightly differently. Blackbox uses the time of
+the `sched_switch` tracepoint. The kernel charges both tasks at its cached
+run-queue clock, which is read earlier in `__schedule()`. After a wakeup
+preemption, that clock is the wakeup time (`rq_clock_skip_update`). The
+difference moves time between neighbouring tasks, or between a task's CPU
+time and its wait, but does not create or lose time. The direction differs
+by scheduler: on the CFS kernels the sleepers read low on CPU and high on
+waits, and on 7.0 (EEVDF) they read high on CPU.
+
+Measured under TCG on December 28, 2026. Each column shows the largest
+difference across all tasks and runs:
+
+| Linux | Runs | On-CPU per task | Wait per task | Per switch | Total on-CPU | Busy on-CPU + wait | Switch-ins |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 5.15 | 7 | 11.0 ms (2.7%) | 13.2 ms (2.3%) | 10.8 µs | 0.005% | 0.19 ms | exact |
+| 6.1 | 7 | 11.4 ms (2.8%) | 13.2 ms (2.2%) | 11.4 µs | 0.008% | 0.08 ms | exact |
+| 6.8 | 7 | 2.7 ms (1.0%) | 7.6 ms (0.7%) | 5.9 µs | 0.005% | 0.08 ms | exact |
+| 7.0 | 10 | 6.0 ms (2.2%) | 4.8 ms (0.5%) | 6.0 µs | 0.008% | 0.73 ms | ±1 |
+
+"Per switch" divides a task's larger difference by the number of switches
+it took part in, which is two per run. The total covers all five tasks.
+Busy tasks never block between the stops, so their on-CPU time plus wait
+must match the kernel's sum however it is split.
+
+The test allows:
+
+- 3 ms plus 40 µs per switch for each task's on-CPU time and wait, about
+  3.5 times the worst measured per-switch value
+- 2 ms plus 0.2% for the five tasks' total on-CPU time
+- 2 ms plus 0.1% for each busy task's on-CPU time plus wait
+- a difference of 2 switch-ins per task
+
+Per-task differences up to a few percent come from the switch placement
+above. A classification error is much larger. If a woken task's wait were
+counted as blocked time, or a preempted task's wait were missed, the test
+would be off by hundreds of milliseconds. The fixed 2 or 3 ms in each
+allowance leaves room for a virtual CPU that a loaded host stalls in the
+middle of one switch, which can delay that switch by milliseconds.
+
 ## Independent measurements
 
 Timing checks run separately on KVM. Use a native `perf` binary with

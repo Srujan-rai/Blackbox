@@ -6,6 +6,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import signal
 import struct
 import subprocess
 import time
@@ -914,8 +915,137 @@ def bench():
     assert not failed, failed
 
 
+def schedstat(pid):
+    """On-CPU ns, run-queue wait ns and times run, from the kernel's own
+    CONFIG_SCHED_INFO accounting, independent of every hook Blackbox uses."""
+    path = Path(f"/proc/{pid}/task/{pid}/schedstat")
+    assert path.exists(), "no schedstat: kernel built without CONFIG_SCHED_INFO"
+    return tuple(map(int, path.read_text().split()))
+
+
+def contended_child(cpu, busy):
+    # A forked child must never return into the test.
+    try:
+        os.sched_setaffinity(0, {cpu})
+        while True:
+            if busy:
+                continue
+            # Run about 0.3 ms, then sleep about 1 ms: every turn is a wakeup.
+            spin = time.monotonic_ns() + 300_000
+            while time.monotonic_ns() < spin:
+                pass
+            time.sleep(0.001)
+    finally:
+        os._exit(1)
+
+
+def stop_all(tasks):
+    """Stop every task and wait until none is running or queued, so a
+    schedstat read falls where neither tool has a wait or slice open."""
+    for pid in tasks:
+        os.kill(pid, signal.SIGSTOP)
+    for pid in tasks:
+        wait_for(lambda: Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "T",
+                 f"pid {pid} to stop")
+    # The state is visible just before the task's own switch-out.
+    time.sleep(0.05)
+
+
+def schedstat_crosscheck():
+    """Compare per-task on-CPU time and run-queue waits with schedstat.
+
+    The guests have neither runqlat nor perf, so the reference is the
+    kernel's per-task accounting. Three busy processes and two that sleep
+    and wake share CPU 3 for 2 s, covering preemption and wakeup waits.
+    The reader stays on CPU 0 so it neither competes nor delays itself.
+
+    Window edges: a read while a task runs or waits splits a slice or a
+    wait, and each tool would split it at a slightly different time. So
+    the tasks are stopped (SIGSTOP) for both reads and resumed in between:
+    every slice and wait then starts and ends between the reads, in both
+    views, and Blackbox's are summed whole. SIGCONT is a wakeup, so the
+    first wait of each task is measured like any other.
+
+    The remaining difference is where each tool puts a switch. Blackbox
+    stamps the sched_switch tracepoint; the kernel charges both tasks at
+    its cached run-queue clock, read earlier in __schedule() and, after a
+    wakeup preemption, at the wakeup itself (rq_clock_skip_update). That
+    moves time between a task and its neighbour, or between a task's
+    on-CPU time and its wait, but never creates or loses any. The
+    measured spread and how the allowances follow from it are in
+    docs/validation.md ("Kernel scheduler accounting").
+    """
+    cpu, span = 3, 2.0
+    affinity = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, {0})
+    busy = (True, True, True, False, False)
+    tasks = []
+    try:
+        with recording():
+            for spin in busy:
+                pid = os.fork()
+                if pid == 0:
+                    contended_child(cpu, spin)
+                tasks.append(pid)
+            time.sleep(0.3)
+            stop_all(tasks)
+            before = {pid: schedstat(pid) for pid in tasks}
+            t0 = time.monotonic_ns()
+            for pid in tasks:
+                os.kill(pid, signal.SIGCONT)
+            time.sleep(span)
+            stop_all(tasks)
+            after = {pid: schedstat(pid) for pid in tasks}
+            t1 = time.monotonic_ns()
+            path = "/tmp/schedstat.json"
+            cli("dump", "-o", path)
+    finally:
+        for pid in tasks:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.sched_setaffinity(0, affinity)
+    dump = json.loads(Path(path).read_text())
+    assert dump["runq_measured"] and dump["overhead"]["events_dropped_kernel"] == 0
+    base = dump["window"]["start_monotonic_ns"]
+    assert base < t0, dump["window"]
+    lo, hi = (t0 - base) / 1000, (t1 - base) / 1000
+    # Perfetto slices come from the same reconstruction as the report:
+    # on-cpu slices, and runnable gaps split by the measured waits.
+    trace = json.loads(cli("report", path, "--perfetto"))
+
+    ms = 1e6
+    totals = [0, 0]
+    for pid, spin in zip(tasks, busy):
+        (run0, wait0, n0), (run1, wait1, n1) = before[pid], after[pid]
+        mine = [e for e in trace["traceEvents"] if e.get("cat") == "sched" and e["tid"] == pid
+                and lo < e["ts"] + e["dur"] <= hi]
+        oncpu = 1000 * sum(e["dur"] for e in mine if e["name"] == "on-cpu")
+        waited = 1000 * sum(e["dur"] for e in mine if e["name"] == "runnable")
+        runs = sum(1 for e in dump["events"] if e["next_pid"] == pid and t0 < e["ts_ns"] <= t1)
+        run, wait, count = run1 - run0, wait1 - wait0, n1 - n0
+        print(f"  {'busy ' if spin else 'sleep'} pid {pid}: on-cpu {run / ms:.3f} / "
+              f"{oncpu / ms:.3f} ms, wait {wait / ms:.3f} / {waited / ms:.3f} ms, "
+              f"runs {count} / {runs} (schedstat / Blackbox)")
+        assert count > 100 and wait > 0, "schedstat is not counting"
+        assert abs(runs - count) <= 2, (runs, count)
+        allowed = 3 * ms + 2 * count * 40_000
+        assert abs(oncpu - run) <= allowed, ("on-cpu", pid, oncpu, run, allowed)
+        assert abs(waited - wait) <= allowed, ("wait", pid, waited, wait, allowed)
+        if spin:
+            # Never blocked between the stops: on-CPU time plus waiting
+            # is its whole runnable time in both views, however split.
+            assert abs(oncpu + waited - run - wait) <= 2 * ms + (run + wait) / 1000, pid
+        totals[0] += run
+        totals[1] += oncpu
+    run, oncpu = totals
+    print(f"  total on-cpu {run / ms:.3f} / {oncpu / ms:.3f} ms "
+          f"({(oncpu - run) / run:+.3%})")
+    assert abs(oncpu - run) <= 2 * ms + run / 500, "total on-CPU time differs"
+    print("Schedstat cross-check passed")
+
 smoke()
 if mode == "smoke":
+    schedstat_crosscheck()
     # The guest's root comes from an initramfs built without root: owned by
     # the builder and group/world writable. A real root is root's and 0755,
     # and the journal refuses to sit below anything else.
