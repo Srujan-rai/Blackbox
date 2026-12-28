@@ -1021,16 +1021,24 @@ def schedstat_crosscheck():
                 and lo < e["ts"] + e["dur"] <= hi]
         oncpu = 1000 * sum(e["dur"] for e in mine if e["name"] == "on-cpu")
         waited = 1000 * sum(e["dur"] for e in mine if e["name"] == "runnable")
-        runs = sum(1 for e in dump["events"] if e["next_pid"] == pid and t0 < e["ts_ns"] <= t1)
+        switch_ins = [e for e in dump["events"] if e["next_pid"] == pid and t0 < e["ts_ns"] <= t1]
+        runs = len(switch_ins)
+        # The BPF measurement itself, independent of the gap reconstruction:
+        # every switch-in carries its wait, so the sum is the task's run-queue
+        # time from the RUNQ stamps alone.
+        measured = sum(e.get("runq_ns", 0) for e in switch_ins)
+        unmeasured = sum(1 for e in switch_ins if not e.get("runq_ns"))
         run, wait, count = run1 - run0, wait1 - wait0, n1 - n0
         print(f"  {'busy ' if spin else 'sleep'} pid {pid}: on-cpu {run / ms:.3f} / "
               f"{oncpu / ms:.3f} ms, wait {wait / ms:.3f} / {waited / ms:.3f} ms, "
-              f"runs {count} / {runs} (schedstat / Blackbox)")
+              f"runq_ns {measured / ms:.3f} ms, runs {count} / {runs} (schedstat / Blackbox)")
         assert count > 100 and wait > 0, "schedstat is not counting"
         assert abs(runs - count) <= 2, (runs, count)
         allowed = 3 * ms + 2 * count * 40_000
         assert abs(oncpu - run) <= allowed, ("on-cpu", pid, oncpu, run, allowed)
         assert abs(waited - wait) <= allowed, ("wait", pid, waited, wait, allowed)
+        assert unmeasured == 0, ("switch-ins without runq_ns", pid, unmeasured)
+        assert abs(measured - wait) <= allowed, ("runq_ns", pid, measured, wait, allowed)
         if spin:
             # Never blocked between the stops: on-CPU time plus waiting
             # is its whole runnable time in both views, however split.

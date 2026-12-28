@@ -179,6 +179,11 @@ reconstruction as `blackbox report`), and compares each task:
   `sum_exec_runtime`.
 - **Run-queue wait.** The sum of its `runnable` slices (waits after a
   preemption or a wakeup), against the change in `run_delay`.
+- **Run-queue wait from `runq_ns`.** The sum of the `runq_ns` values on
+  its switch-ins, which the BPF program measured directly, against the
+  same change in `run_delay`. Every switch-in in the interval must carry a
+  measured wait. This checks the kernel-side stamps on their own, apart
+  from how the report splits gaps.
 - **Switch-ins.** Switches to the task, against the change in the third
   field.
 
@@ -208,7 +213,8 @@ must match the kernel's sum however it is split.
 
 The test allows:
 
-- 3 ms plus 40 µs per switch for each task's on-CPU time and wait, about
+- 3 ms plus 40 µs per switch for each task's on-CPU time and each of its
+  two wait sums, about
   3.5 times the worst measured per-switch value
 - 2 ms plus 0.2% for the five tasks' total on-CPU time
 - 2 ms plus 0.1% for each busy task's on-CPU time plus wait
@@ -220,6 +226,39 @@ counted as blocked time, or a preempted task's wait were missed, the test
 would be off by hundreds of milliseconds. The fixed 2 or 3 ms in each
 allowance leaves room for a virtual CPU that a loaded host stalls in the
 middle of one switch, which can delay that switch by milliseconds.
+
+### A task preempted while going to sleep
+
+A task that has set a sleep state but not yet called `schedule()` can be
+preempted. `sched_switch` then reports it as `R+` (`TASK_REPORT_MAX`), so
+the BPF program stamps its run-queue entry at the preemption. If its waker
+then wakes it while it is still queued, `ttwu_runnable()` fires
+`sched_wakeup` and the stamp is replaced by the wakeup time. `runq_ns`
+then counts from the wakeup, not the preemption.
+
+This is intended. Without the preemption the task would have reached
+`schedule()`, slept, and become runnable at the wakeup, so only the time
+after the wakeup is delay the scheduler added. The other tools agree:
+
+- The kernel's `run_delay` counts none of this wait. `sched_info_depart()`
+  starts the wait clock only for a task whose state is `TASK_RUNNING`, and
+  `ttwu_runnable()` does not enqueue the task again, so
+  `sched_info_arrive()` adds nothing (checked in 5.15, 6.8 and current
+  mainline `kernel/sched/stats.h` and `core.c`).
+- BCC's `runqlat` stamps a switched-out task only when `prev->__state` is
+  `TASK_RUNNING`, so it too measures from the wakeup.
+
+A wakeup cannot replace any other preemption stamp: a task preempted in
+`TASK_RUNNING` fails `ttwu_state_match()`, so no `sched_wakeup` fires for
+it. The report's gap view still counts the whole gap after an `R+`
+switch-out as runnable, so in this case the gap is longer than `runq_ns`.
+
+The case needs kernel preemption inside a few instructions. On December
+28, 2026 two 7.0 guests (TCG, `preempt=lazy` and `preempt=full`) ran three
+and six pairs of pipe ping-pong processes with two busy processes on one
+CPU, four runs in all. Of about 1,250 runnable switch-outs of ping-pong
+tasks (and 1,350 of the busy ones), no stamp was replaced: every switch-in
+after one carried exactly the gap.
 
 ### Run-queue map capacity
 
