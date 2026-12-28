@@ -206,9 +206,9 @@ A *search* that finds nothing is not fatal: the daemon logs it, reports
 
 Use the `switch history` line in `blackbox status` to see how much time
 your switches cover. At a steady rate, the window is approximately
-`min(max_seconds, max_events / switches_per_second)`. At roughly 500k
-events/second on an 8-CPU host, the default 250 000 events is only about half a
-second. If you need a longer window on a busy machine, raise `max_events`
+`min(max_seconds, max_events / switches_per_second)`. The default 250 000
+events last 5 seconds at 50k switches/second and half a second at 500k, so
+measure your own rate under load rather than at idle. If you need a longer window on a busy machine, raise `max_events`
 (each switch is an 88-byte record plus queue overhead — 1M events is on the order
 of tens of MB). `overhead.events_evicted` in a dump tells you how much was
 thrown away to honour the cap.

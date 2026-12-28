@@ -303,8 +303,9 @@ Method, raw numbers and reproduction steps: [docs/overhead.md](docs/overhead.md)
 
 - **History only while running**, unless `[journal]` is enabled: then a
   stall that kills `blackboxd` loses at most the last flush interval.
-- **Busy hosts shorten the window.** At ~500k switches/s the default 250k
-  events cover ~0.5 s. Raise `max_events` or use a PID filter.
+- **Busy hosts shorten the window.** The default 250k events cover 5 s at
+  50k switches/s, but only 0.5 s on a host doing 500k/s. `blackbox status`
+  shows what yours covers; raise `max_events` or use a PID filter.
 - **15-character names.** You get the kernel `comm` and a truncated exec path,
   not full command lines.
 - **Needs BTF** (`CONFIG_DEBUG_INFO_BTF`).

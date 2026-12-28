@@ -531,8 +531,8 @@ blackboxd stopped</pre>
         <div class="note">
           <b>Window math</b>
           The window is <code>min(max_events / ingest-rate, max_seconds)</code>.
-          At 500k switches/s the 250k cap holds only ~0.5 s, <em>exactly when you need the
-          trace most</em>. Raise <code>max_events</code>, or scope with
+          The 250k cap holds 5 s at 50k switches/s but only 0.5 s at 500k/s, and the rate
+          rises <em>exactly when you need the trace most</em>. Raise <code>max_events</code>, or scope with
           <code>filter_pids</code> to cut ingest.
         </div>
       </div>
@@ -668,7 +668,7 @@ blackboxd stopped</pre>
       <table>
         <tr><th>Limit</th><th>What it means</th><th>Mitigation</th></tr>
         <tr><td class="lead">Machine-wide overhead</td><td>Tracepoint fires on every switch; +20% worst case on switch-heavy load; daemon 2.2% of a core</td><td><code>filter_pids</code> → +1.5–4.7%; scope to the box that matters</td></tr>
-        <tr><td class="lead">Bounded window</td><td>250k events / 30 s default; short at 500k switches/s</td><td>Raise <code>max_events</code>, PID-filter ingest</td></tr>
+        <tr><td class="lead">Bounded window</td><td>250k events / 30 s default; shorter as the switch rate rises</td><td>Raise <code>max_events</code>, PID-filter ingest</td></tr>
         <tr><td class="lead">History in RAM only</td><td>Daemon restart loses the window, and the crash you care about may kill the daemon</td><td>Persistent dump is the long-term answer (roadmap)</td></tr>
         <tr><td class="lead">I/O blind spots</td><td>Shows blocked-without-CPU, not the block reason</td><td>Block-layer sources planned</td></tr>
         <tr><td class="lead">Young project</td><td>v0.3 · 40+ commits · single maintainer</td><td>238 tests, schema-versioned dumps, honest docs</td></tr>
