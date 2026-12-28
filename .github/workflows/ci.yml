@@ -160,6 +160,54 @@ jobs:
           REQUIRE_RPM: '1'
         run: scripts/ci/check-packages.sh target/package
 
+  fuzz:
+    name: Fuzz smoke run
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # cargo-fuzz needs nightly; fuzz/ is its own workspace, so this job
+    # never touches the stable build above.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: fuzz
+          workspaces: fuzz -> target
+
+      - name: Install cargo-fuzz
+        # Pinned: CI runs it with the repository checked out.
+        run: cargo install --locked cargo-fuzz@0.13.2
+
+      - name: Build every target
+        working-directory: fuzz
+        # fuzz/Cargo.lock is committed: no fresh dependency resolution here.
+        run: cargo fuzz build
+
+      - name: Run each target for 30 seconds
+        working-directory: fuzz
+        run: |
+          set -euo pipefail
+          for target in $(cargo fuzz list); do
+            mkdir -p "corpus/$target" "seeds/$target"
+            cargo fuzz run "$target" "corpus/$target" "seeds/$target" -- \
+              -max_total_time=30 -rss_limit_mb=2048 -timeout=30
+          done
+
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
   kernel:
     name: Load and trace on Linux ${{ matrix.kernel }}
     needs: [test, bpf]

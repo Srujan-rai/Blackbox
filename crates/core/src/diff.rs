@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::dump::Dump;
+use crate::dump::{add_ns, sum_ns, Dump};
 use crate::event::printable;
 use crate::report::{fmt_dur, fmt_wait, format_wall, kv, ns_to_s, percentile, rule};
 
@@ -165,17 +165,21 @@ impl Profile {
         };
 
         let slices = dump.slices();
-        let capacity: u64 = slices.iter().map(|s| s.duration_ns()).sum();
-        let idle: u64 = slices
-            .iter()
-            .filter(|s| s.is_idle())
-            .map(|s| s.duration_ns())
-            .sum();
+        let capacity = sum_ns(slices.iter().map(|s| s.duration_ns()));
+        let idle = sum_ns(
+            slices
+                .iter()
+                .filter(|s| s.is_idle())
+                .map(|s| s.duration_ns()),
+        );
         let busy_pct = (!dump.scoped() && capacity > 0)
             .then(|| 100.0 * (capacity - idle) as f64 / capacity as f64);
         let mut cpu_ns: BTreeMap<String, u64> = BTreeMap::new();
         for s in slices.iter().filter(|s| !s.is_idle()) {
-            *cpu_ns.entry(name(s.tgid, &s.comm)).or_default() += s.duration_ns();
+            add_ns(
+                cpu_ns.entry(name(s.tgid, &s.comm)).or_default(),
+                s.duration_ns(),
+            );
         }
         let cpu = cpu_ns
             .into_iter()
@@ -186,13 +190,16 @@ impl Profile {
         let mut stack_ns: BTreeMap<String, u64> = BTreeMap::new();
         for (gap, previous) in dump.gaps_with_state() {
             if gap.runnable {
-                *delay_ns.entry(name(gap.tgid, gap.comm)).or_default() += gap.duration_ns();
+                add_ns(
+                    delay_ns.entry(name(gap.tgid, gap.comm)).or_default(),
+                    gap.duration_ns(),
+                );
                 continue;
             }
             let stack = previous.map_or(0, |e| e.prev_stack);
             if dump.stacks_recorded && stack != 0 {
                 let key = stack_key(dump.stack(stack).unwrap_or_default());
-                *stack_ns.entry(key).or_default() += gap.duration_ns();
+                add_ns(stack_ns.entry(key).or_default(), gap.duration_ns());
             }
         }
         let rate = |m: BTreeMap<String, u64>| -> BTreeMap<String, f64> {
@@ -228,11 +235,11 @@ impl Profile {
         });
 
         let irq = dump.irq_recorded.then(|| {
-            let span: u64 = dump.irq.iter().map(|s| s.interval_ns).sum();
+            let span = sum_ns(dump.irq.iter().map(|s| s.interval_ns));
             let mut ns: BTreeMap<u32, u64> = BTreeMap::new();
             for sample in &dump.irq {
                 for c in &sample.cpus {
-                    *ns.entry(c.cpu).or_default() += c.total();
+                    add_ns(ns.entry(c.cpu).or_default(), c.total());
                 }
             }
             ns.into_iter()
@@ -750,6 +757,16 @@ mod tests {
         out.lines()
             .find(|l| l.ends_with(&format!("  {label}")))
             .unwrap_or_else(|| panic!("no row {label:?} in\n{out}"))
+    }
+
+    /// Found by fuzzing: see `report::tests::huge`.
+    #[test]
+    fn hostile_totals_saturate_instead_of_panicking() {
+        let d = crate::report::tests::huge();
+        let base = dump(vec![], 10 * NS);
+        render_diff(&d, &d, DiffOptions::default());
+        render_diff(&base, &d, DiffOptions::default());
+        render_diff(&d, &base, DiffOptions { top: 0 });
     }
 
     #[test]

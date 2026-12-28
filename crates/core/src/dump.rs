@@ -274,6 +274,23 @@ pub struct Dump {
     pub stacks: Vec<KernelStack>,
 }
 
+/// A monotonic timestamp plus a clock offset, clamped to the `u64` range.
+/// Both come from the file, so their sum must not be trusted to fit.
+pub fn mono_to_unix(monotonic_ns: u64, clock_offset_ns: i64) -> u64 {
+    (i128::from(monotonic_ns) + i128::from(clock_offset_ns)).clamp(0, i128::from(u64::MAX)) as u64
+}
+
+/// Add durations from a file without overflowing: a hostile dump can carry
+/// timestamps whose sum does not fit, and a report must not panic on it.
+pub(crate) fn add_ns(total: &mut u64, ns: u64) {
+    *total = total.saturating_add(ns);
+}
+
+/// Sum durations, saturating; see [`add_ns`].
+pub(crate) fn sum_ns(ns: impl IntoIterator<Item = u64>) -> u64 {
+    ns.into_iter().fold(0, u64::saturating_add)
+}
+
 /// Host facts worth having next to every dump, since a trace without them is
 /// hard to act on later.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -287,7 +304,7 @@ pub struct HostSnapshot {
 impl Dump {
     /// Convert a monotonic event timestamp to wall-clock nanoseconds.
     pub fn unix_ns(&self, monotonic_ns: u64) -> u64 {
-        (monotonic_ns as i64 + self.clock_offset_ns).max(0) as u64
+        mono_to_unix(monotonic_ns, self.clock_offset_ns)
     }
 
     /// Monotonic timestamps, chronological.
@@ -529,8 +546,8 @@ impl Dump {
         clock_offset_ns: i64,
         truncated: bool,
     ) -> Self {
-        let start_unix_ns = (window_start_mono as i64 + clock_offset_ns).max(0) as u64;
-        let end_unix_ns = (window_end_mono as i64 + clock_offset_ns).max(0) as u64;
+        let start_unix_ns = mono_to_unix(window_start_mono, clock_offset_ns);
+        let end_unix_ns = mono_to_unix(window_end_mono, clock_offset_ns);
         Self {
             schema_version: SCHEMA_VERSION,
             generated_unix_ns,
@@ -658,6 +675,31 @@ mod tests {
         let d = dump();
         assert_eq!(d.unix_ns(0), 1_700_000_000_000_000_000);
         assert_eq!(d.unix_ns(10_000_000_000), 1_700_000_010_000_000_000u64);
+    }
+
+    /// Found by fuzzing: a file's timestamp plus its clock offset overflowed.
+    #[test]
+    fn wall_clock_conversion_clamps_hostile_values() {
+        let mut d = dump();
+        d.clock_offset_ns = i64::MAX;
+        assert_eq!(d.unix_ns(u64::MAX), u64::MAX);
+        assert_eq!(d.unix_ns(i64::MAX as u64 + 1), u64::MAX);
+        d.clock_offset_ns = i64::MIN;
+        assert_eq!(d.unix_ns(0), 0);
+        assert_eq!(d.unix_ns(u64::MAX), u64::MAX - (1 << 63));
+        let w = Dump::new(
+            d.trigger.clone(),
+            u64::MAX,
+            u64::MAX,
+            Vec::new(),
+            Vec::new(),
+            OverheadInfo::default(),
+            HostSnapshot::default(),
+            0,
+            i64::MAX,
+            false,
+        );
+        assert_eq!(w.window.end_unix_ns, u64::MAX);
     }
 
     #[test]

@@ -1,0 +1,65 @@
+[package]
+name = "blackbox-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+
+# Built with nightly by cargo-fuzz, so kept out of the host workspace: stable
+# `cargo build/test/clippy --workspace` never sees it. See docs/validation.md.
+[workspace]
+members = ["."]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+blackbox-core = { path = "../crates/core" }
+serde_json = "1"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "dump_json"
+path = "fuzz_targets/dump_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dump_render"
+path = "fuzz_targets/dump_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc"
+path = "fuzz_targets/ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_segment"
+path = "fuzz_targets/journal_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_records"
+path = "fuzz_targets/wire_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dump_diff"
+path = "fuzz_targets/dump_diff.rs"
+test = false
+doc = false
+bench = false
