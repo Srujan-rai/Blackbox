@@ -5,6 +5,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import time
@@ -95,6 +96,51 @@ def smoke():
         print("Switches:", len(trace["events"]), "child:", pid, "lifecycle:", sorted(kinds))
         if mode == "compare":
             subprocess.run(["python3", "-u", "/compare.py"], check=True, timeout=45)
+
+
+def parse_exposition(text):
+    """Samples of a Prometheus text exposition, checking every one is typed."""
+    typed, samples = set(), {}
+    line_re = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(?:[a-zA-Z_][a-zA-Z0-9_]*="(?:[^"\\\n]|\\.)*",?)*\})? (\S+)$')
+    for line in text.splitlines():
+        if line.startswith("# TYPE "):
+            name, kind = line.split()[2:4]
+            assert kind in ("counter", "gauge"), line
+            typed.add(name)
+        elif line.startswith("# HELP "):
+            continue
+        else:
+            m = line_re.match(line)
+            assert m, f"not exposition format: {line!r}"
+            assert m.group(1) in typed, f"untyped sample: {line!r}"
+            samples[m.group(1) + (m.group(2) or "")] = float(m.group(3))
+    return samples
+
+
+def metrics():
+    # The textfile appears with a readable mode, parses, counts switches
+    # and the manual dump, and is removed by a clean stop.
+    prom = Path("/var/lib/node_exporter/textfile_collector/blackbox.prom")
+    config = Path("/tmp/metrics.toml")
+    config.write_text(f'[metrics]\ntextfile = "{prom}"\ninterval_ms = 1000\n')
+    with recording("--config", config):
+        cli("dump", "-o", "/tmp/metrics-dump.json")
+        time.sleep(2.5)
+        assert prom.stat().st_mode & 0o777 == 0o644, oct(prom.stat().st_mode)
+        samples = parse_exposition(prom.read_text())
+        assert samples["blackbox_bpf_attached"] == 1, samples
+        assert samples['blackbox_events_recorded_total{stream="sched"}'] > 0, samples
+        assert samples['blackbox_triggers_total{reason="manual"}'] == 1, samples
+        assert samples["blackbox_dumps_written_total"] == 1, samples
+        assert samples["blackbox_runq_measured"] == 1, samples
+        assert 'blackbox_runq_latency_seconds{quantile="0.99"}' in samples, samples
+        assert 'blackbox_kernel_drops_total{stream="lifecycle"}' in samples, samples
+        status = cli("status")
+        assert f"metrics           {prom}" in status, status
+        assert not list(prom.parent.glob(".*.tmp"))
+    assert not prom.exists(), "a clean stop must remove the metrics file"
+    print("Metrics passed:", int(samples['blackbox_events_recorded_total{stream="sched"}']),
+          "switches")
 
 
 def process_scope():
@@ -780,6 +826,7 @@ if mode == "smoke":
     # and the journal refuses to sit below anything else.
     os.chown("/", 0, 0)
     os.chmod("/", 0o755)
+    metrics()
     journal()
     hook()
     capabilities()

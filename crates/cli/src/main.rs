@@ -377,6 +377,7 @@ fn print_status(info: StatusInfo) {
     }
     print_journal(&info);
     print_hook(&info);
+    print_metrics(&info);
 }
 
 fn print_hook(info: &StatusInfo) {
@@ -410,6 +411,26 @@ fn print_hook(info: &StatusInfo) {
         ),
         (Some(outcome), None) => println!("  last run        {}", printable(outcome)),
         _ => println!("  last run        none yet"),
+    }
+}
+
+fn print_metrics(info: &StatusInfo) {
+    let Some(m) = &info.metrics else { return };
+    println!();
+    println!(
+        "metrics           {} every {}ms",
+        printable(&m.textfile),
+        m.interval_ms
+    );
+    match m.last_write_unix_ns {
+        Some(ts) => println!("  last write      {} ({} written)", unix_text(ts), m.writes),
+        None => println!("  last write      none yet"),
+    }
+    if let Some(err) = &m.error {
+        println!("  FAILING         {}", printable(err));
+    }
+    if m.writes_failed > 0 {
+        println!("  failed writes   {}", m.writes_failed);
     }
 }
 

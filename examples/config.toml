@@ -132,3 +132,13 @@ flush_interval_ms = 1000
 command = []
 # Kill the command and everything it started after this long (100..=600000).
 timeout_ms = 30000
+
+[metrics]
+# Write counters (kernel drops, evictions, triggers, dumps) and run-queue
+# latency percentiles for node_exporter's textfile collector. Off unless set.
+# Absolute, ending in .prom; replaced atomically, mode 0644. The directory
+# must not be a symlink or group/other-writable unless sticky; its ancestors
+# must also belong to root or the daemon. See docs/operations.md#metrics.
+# textfile = "/var/lib/node_exporter/textfile_collector/blackbox.prom"
+# How often the file is rewritten (1000..=300000).
+interval_ms = 15000

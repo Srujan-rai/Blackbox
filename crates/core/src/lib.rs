@@ -23,6 +23,7 @@ pub mod irq;
 pub mod journal;
 pub mod latency;
 pub mod lifecycle;
+pub mod metrics;
 pub mod oncpu;
 pub mod oom;
 pub mod perfetto;

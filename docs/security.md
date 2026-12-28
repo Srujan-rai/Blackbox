@@ -191,6 +191,35 @@ root cron job, and keep the program as simple as the job allows.
 - The dump the hook receives is the `0600` file the daemon wrote, readable
   by the hook because it runs as the same user.
 
+## Metrics file
+
+The optional `[metrics].textfile` (off by default) holds only counters and
+run-queue percentiles: no process names, pids, cgroups or paths, so it is
+written `0644` for node_exporter to read. Its directory may not belong to
+the daemon, so each write follows the journal's ownership rule, with the
+last directory relaxed for node_exporter setups:
+
+- Every ancestor of the directory must belong to root or the daemon and not
+  be writable by group or others unless sticky (like `/tmp`). Existing
+  ancestors are checked before a missing directory is created (`0755`), and
+  the whole path is checked again after.
+- The directory itself may belong to any user (such as `node_exporter`),
+  but must not be a symlink and must not be writable by group or others
+  unless sticky. A sticky group-writable directory (`1775 root:blackbox`)
+  lets the daemon add its file without letting group members replace it.
+
+After the check the directory is opened once with `O_DIRECTORY |
+O_NOFOLLOW`, and the daemon refuses it if the descriptor is not the
+directory it checked. The temporary file is created `O_EXCL | O_NOFOLLOW`
+through that descriptor, renamed over the target within it and, on failure,
+unlinked within it, so a directory swapped after the check is never written
+to and a symlink planted at either name is replaced, never followed.
+
+A clean stop removes the file only if it is still the one the daemon last
+put there (same device and inode, a regular file, checked with no symlink
+followed), and only after the directory passes the same check again.
+Anything else at that name is left alone.
+
 ## Honest output
 
 Dumps carry their own completeness counters (evictions and kernel drops), so a

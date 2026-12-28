@@ -4,6 +4,7 @@ mod cgroupfs;
 pub mod collect;
 pub mod hook;
 pub mod journal;
+pub mod metrics;
 pub mod privilege;
 pub mod runtime;
 mod task_layout;

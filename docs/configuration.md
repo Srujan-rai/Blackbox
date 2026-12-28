@@ -58,6 +58,10 @@ timestamped_names = true
 [hook]
 # command    = ["/usr/local/bin/ship-dump", "--to", "backup"]  # dump path appended
 # timeout_ms = 30000           # 100..=600000; the process group is killed after it
+
+[metrics]
+# textfile    = "/var/lib/node_exporter/textfile_collector/blackbox.prom"
+# interval_ms = 15000          # 1000..=300000
 ```
 
 ## Triggers
@@ -392,6 +396,60 @@ timeout_ms = 30000
   sandbox, but without its capabilities: see
   [security.md](security.md#post-dump-hook). For an example that copies dumps
   off the host, see [operations.md](operations.md#shipping-dumps-off-the-host).
+
+## Metrics
+
+Off by default. With `[metrics].textfile` set the daemon writes its counters
+in the Prometheus text format for node_exporter's
+[textfile collector](https://github.com/prometheus/node_exporter#textfile-collector),
+so drops, triggers and run-queue latency can be graphed and alerted on.
+Wiring it up is in [operations.md](operations.md#metrics).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `textfile` | unset (off) | Absolute path of the file, ending in `.prom`, normally inside node_exporter's `--collector.textfile.directory`. |
+| `interval_ms` | `15000` | How often the file is rewritten. 1000 to 300000. Checked even with `textfile` unset. |
+
+| Metric | Type | Labels |
+|---|---|---|
+| `blackbox_build_info` | gauge, always 1 | `version` |
+| `blackbox_start_time_seconds` | gauge | |
+| `blackbox_bpf_attached` | gauge, 0 or 1 | |
+| `blackbox_runq_measured` | gauge, 0 or 1 | |
+| `blackbox_events_recorded_total` | counter | `stream`: `sched`, `lifecycle`, `block_io` (with `[bpf].block_io`) |
+| `blackbox_events_evicted_total` | counter | `stream` |
+| `blackbox_kernel_drops_total` | counter | `stream` |
+| `blackbox_triggers_total` | counter: dumps attempted | `reason`: `manual`, `oom`, `psi_cpu`, `psi_io`, `psi_memory`, `runq_latency` |
+| `blackbox_dumps_written_total`, `blackbox_dump_failures_total` | counter | |
+| `blackbox_runq_waits` | gauge: waits in the window | (when run-queue latency is measured) |
+| `blackbox_runq_latency_seconds` | gauge | `quantile`: `0.5`, `0.9`, `0.99` (when the window has waits) |
+| `blackbox_runq_latency_max_seconds` | gauge | |
+| `blackbox_stacks_dropped_total` | counter | (with `[bpf].stacks`) |
+| `blackbox_journal_bytes`, `blackbox_journal_budget_bytes`, `blackbox_journal_failing` | gauge | (with `[journal]`) |
+| `blackbox_journal_records_written_total`, `_records_missed_total`, `_records_skipped_total`, `_flushes_failed_total` | counter | (with `[journal]`) |
+| `blackbox_hardirq_seconds_total` | counter | (with `[bpf].irq`) |
+| `blackbox_softirq_seconds_total` | counter | `vector`: `HI`, `TIMER`, `NET_TX`, ... (with `[bpf].irq`) |
+
+- Counters start at 0 when the daemon starts and only grow while it runs;
+  `blackbox_start_time_seconds` changes on a restart. Run-queue percentiles
+  are nearest-rank over the waits in the current history window (the same
+  method as `blackbox report`), so they cover `max_seconds` or less when
+  `max_events` binds. A wait at `4.294967295` s is saturated: at least that.
+- Labels never name a process, pid or cgroup, so the series count is fixed.
+- Cost: one copy of the window's run-queue waits under the runtime lock per
+  interval (4 bytes per measured switch, at most `max_events`); sorting,
+  formatting and the write happen on the metrics thread with no lock held.
+- The file is replaced atomically (an `O_EXCL` temporary file named
+  `.blackbox.prom.<pid>.tmp`, which node_exporter ignores, then a rename),
+  mode `0644`. A missing directory is created `0755`. The directory must
+  not be a symlink, nor writable by group or others unless sticky; every
+  ancestor must also belong to root or the daemon's user. See
+  [security.md](security.md#metrics-file). A symlink at the file name is
+  replaced, never followed.
+- A failed write never stops recording: it is logged once, shown as
+  `FAILING` in `blackbox status`, and retried every interval. A clean stop
+  removes the file it wrote (not anything put there since), so stale
+  numbers are not served as live.
 
 ## Dumps on disk
 
