@@ -32,7 +32,7 @@ workspace = true
 # target/release/ are relative to this crate.
 [package.metadata.deb]
 name = "blackbox"
-maintainer = "Srujan Rai <raisrujan@gmail.com>"
+maintainer = "Srujan Rai <Srujan-rai@users.noreply.github.com>"
 copyright = "Srujan Rai"
 license-file = ["../../LICENSE", "0"]
 section = "admin"
