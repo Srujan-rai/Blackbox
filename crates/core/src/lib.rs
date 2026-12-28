@@ -12,6 +12,7 @@
 pub mod blockio;
 pub mod caps;
 pub mod config;
+pub mod diff;
 pub mod dump;
 pub mod event;
 pub mod history;

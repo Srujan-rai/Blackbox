@@ -464,7 +464,7 @@ fn runq_latency(out: &mut String, dump: &Dump, opts: ReportOptions) {
 /// A run-queue wait for display. The BPF side saturates waits at `u32::MAX`
 /// ns (about 4.29 s), so any statistic that lands on that value is a lower
 /// bound and says so with `>=`, whichever percentile it is.
-fn fmt_wait(ns: u64) -> String {
+pub(crate) fn fmt_wait(ns: u64) -> String {
     if ns >= u64::from(crate::event::RUNQ_SATURATED) {
         format!(">={}", fmt_dur(ns))
     } else {
@@ -473,7 +473,7 @@ fn fmt_wait(ns: u64) -> String {
 }
 
 /// Nearest-rank percentile of an ascending, non-empty slice.
-fn percentile(sorted: &[u64], pct: f64) -> u64 {
+pub(crate) fn percentile(sorted: &[u64], pct: f64) -> u64 {
     let rank = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
@@ -805,7 +805,7 @@ fn lifecycle_section(out: &mut String, dump: &Dump, opts: ReportOptions) {
     out.push('\n');
 }
 
-fn rule(out: &mut String, title: &str) {
+pub(crate) fn rule(out: &mut String, title: &str) {
     out.push('\n');
     out.push_str(title);
     out.push('\n');
@@ -815,7 +815,7 @@ fn rule(out: &mut String, title: &str) {
     out.push('\n');
 }
 
-fn kv(out: &mut String, k: &str, v: &str) {
+pub(crate) fn kv(out: &mut String, k: &str, v: &str) {
     out.push_str(&format!("  {k:<16} {}\n", printable(v)));
 }
 
@@ -841,7 +841,7 @@ pub fn fmt_dur(ns: u64) -> String {
     }
 }
 
-fn ns_to_s(ns: u64) -> f64 {
+pub(crate) fn ns_to_s(ns: u64) -> f64 {
     ns as f64 / 1e9
 }
 

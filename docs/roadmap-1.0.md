@@ -83,7 +83,7 @@ write, a full disk and a reboot are all tested.
 | Final dump schema and config keys, documented as stable | S |
 | Metrics as a node_exporter textfile (run-queue percentiles, drops) | S |
 | Post-dump hook: run a local command with the dump path | S |
-| `blackbox diff` between a normal and an incident dump | S/M |
+| `blackbox diff` between a normal and an incident dump. Done: `blackbox diff BASELINE INCIDENT`, every rate per second of its own window, tasks matched by name, new and gone rows ranked by change, CPU, scheduler delay, run-queue latency per CPU, blocked time by stack, block I/O and interrupt time; warns about different hosts, scope, missing sources, short windows and drops; checked by the kernel VM smoke test | S/M |
 | deb and rpm packages | M |
 | Fuzz the dump reader and the socket request parser | M |
 
