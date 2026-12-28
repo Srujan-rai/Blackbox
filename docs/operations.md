@@ -47,7 +47,57 @@ with at startup), so a permissions problem and a missing object file read
 differently. Partial losses appear as `warning` lines under the collection
 state.
 
+### Install from a package
+
+Releases attach a `.deb` and an `.rpm` (x86_64), each with a `.sha256`:
+
+```sh
+sudo apt install ./blackbox_<version>-1_amd64.deb     # Debian, Ubuntu
+sudo dnf install ./blackbox-<version>-1.x86_64.rpm    # Fedora, RHEL
+```
+
+| Path | What |
+|---|---|
+| `/usr/bin/blackbox`, `/usr/bin/blackboxd` | CLI and daemon |
+| `/usr/lib/blackbox/blackbox-bpf.o` | BPF object (found by the default search, see [Placement](#placement-of-the-bpf-object)) |
+| `/usr/lib/systemd/system/blackboxd.service` | The unit below, with `ExecStart=/usr/bin/blackboxd` |
+| `/usr/lib/sysusers.d/blackbox.conf` | The `blackbox` system user |
+| `/etc/blackbox/config.toml` | `examples/config.toml`; a conffile (rpm `%config(noreplace)`), kept across upgrades |
+| `/usr/share/doc/blackbox/examples/` | `blackbox.sysctl.conf` and `blackboxd-root.conf`, not applied |
+
+Installing creates the `blackbox` user (`systemd-sysusers`) and reloads
+systemd, but does **not** enable or start the service:
+
+```sh
+sudo systemctl enable --now blackboxd
+blackbox status
+```
+
+Two choices stay with the administrator. On Debian and Ubuntu kernels that
+refuse `CAP_PERFMON` above `perf_event_paranoid` 2 (see
+[Privileges](#privileges)), lowering it is a system-wide security decision, so
+the package only ships the snippet:
+
+```sh
+sudo install -m644 /usr/share/doc/blackbox/examples/blackbox.sysctl.conf /etc/sysctl.d/60-blackbox.conf
+sudo sysctl --system
+```
+
+The root drop-in for kernels before 5.8 is installed the same way, to
+`/etc/systemd/system/blackboxd.service.d/root.conf`.
+
+Upgrades leave a running daemon on the old build until `sudo systemctl
+restart blackboxd` (a restart drops the in-memory history window). Removing
+the package stops and disables the service; the `blackbox` user and the dumps
+in `/var/lib/blackbox` are kept, also on purge, since dumps may be evidence.
+
+Build the packages yourself (no root) with `cargo install --locked cargo-deb
+cargo-generate-rpm`, then `cargo build --release`, `./crates/bpf/build.sh
+release` and `scripts/package.sh`; they land in `target/package/`.
+
 ### Run under systemd
+
+Without a package:
 
 ```sh
 sudo install -m755 blackbox blackboxd /usr/local/bin/

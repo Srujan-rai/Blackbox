@@ -1,0 +1,8 @@
+#!/bin/sh
+# Debian postrm for the blackbox package. The blackbox user and the dumps in
+# /var/lib/blackbox are kept on purge: dumps may be evidence.
+set -e
+
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi

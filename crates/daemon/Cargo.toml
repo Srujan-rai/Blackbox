@@ -25,3 +25,58 @@ caps = "0.5"
 
 [lints]
 workspace = true
+
+# Packaging: one `blackbox` .deb/.rpm with both binaries. Build with
+# scripts/package.sh, which first stages target/release/package/ (the BPF
+# object, and the unit with ExecStart=/usr/bin/blackboxd). Paths not under
+# target/release/ are relative to this crate.
+[package.metadata.deb]
+name = "blackbox"
+maintainer = "Srujan Rai <raisrujan@gmail.com>"
+copyright = "Srujan Rai"
+license-file = ["../../LICENSE", "0"]
+section = "admin"
+priority = "optional"
+extended-description = """\
+Always-on, low-overhead flight recorder for the Linux scheduler. eBPF \
+captures sched_switch and process lifecycle events; the daemon keeps a \
+bounded history window in memory and writes a JSON dump on PSI, OOM, \
+run-queue latency or manual triggers. The service is installed but not \
+enabled: run `systemctl enable --now blackboxd`."""
+depends = "$auto"
+maintainer-scripts = "../../contrib/package/deb/"
+conf-files = ["/etc/blackbox/config.toml"]
+assets = [
+    ["target/release/blackbox", "usr/bin/", "755"],
+    ["target/release/blackboxd", "usr/bin/", "755"],
+    ["target/release/package/blackbox-bpf.o", "usr/lib/blackbox/", "644"],
+    ["target/release/package/blackboxd.service", "usr/lib/systemd/system/", "644"],
+    ["../../contrib/blackbox.sysusers.conf", "usr/lib/sysusers.d/blackbox.conf", "644"],
+    ["../../examples/config.toml", "etc/blackbox/config.toml", "644"],
+    ["../../contrib/blackbox.sysctl.conf", "usr/share/doc/blackbox/examples/", "644"],
+    ["../../contrib/blackboxd-root.conf", "usr/share/doc/blackbox/examples/", "644"],
+    ["../../README.md", "usr/share/doc/blackbox/", "644"],
+    ["../../docs/operations.md", "usr/share/doc/blackbox/", "644"],
+    ["../../docs/configuration.md", "usr/share/doc/blackbox/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "blackbox"
+summary = "Always-on scheduler flight recorder (eBPF)"
+post_install_script = "../../contrib/package/rpm/post.sh"
+pre_uninstall_script = "../../contrib/package/rpm/preun.sh"
+post_uninstall_script = "../../contrib/package/rpm/postun.sh"
+assets = [
+    { source = "target/release/blackbox", dest = "/usr/bin/blackbox", mode = "755" },
+    { source = "target/release/blackboxd", dest = "/usr/bin/blackboxd", mode = "755" },
+    { source = "target/release/package/blackbox-bpf.o", dest = "/usr/lib/blackbox/blackbox-bpf.o", mode = "644" },
+    { source = "target/release/package/blackboxd.service", dest = "/usr/lib/systemd/system/blackboxd.service", mode = "644" },
+    { source = "../../contrib/blackbox.sysusers.conf", dest = "/usr/lib/sysusers.d/blackbox.conf", mode = "644" },
+    { source = "../../examples/config.toml", dest = "/etc/blackbox/config.toml", mode = "644", config = "noreplace" },
+    { source = "../../contrib/blackbox.sysctl.conf", dest = "/usr/share/doc/blackbox/examples/blackbox.sysctl.conf", mode = "644", doc = true },
+    { source = "../../contrib/blackboxd-root.conf", dest = "/usr/share/doc/blackbox/examples/blackboxd-root.conf", mode = "644", doc = true },
+    { source = "../../README.md", dest = "/usr/share/doc/blackbox/README.md", mode = "644", doc = true },
+    { source = "../../docs/operations.md", dest = "/usr/share/doc/blackbox/operations.md", mode = "644", doc = true },
+    { source = "../../docs/configuration.md", dest = "/usr/share/doc/blackbox/configuration.md", mode = "644", doc = true },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/blackbox/LICENSE", mode = "644", doc = true },
+]

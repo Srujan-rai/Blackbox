@@ -125,6 +125,40 @@ jobs:
           path: crates/bpf/target/bpfel-unknown-none/release/blackbox-bpf
           if-no-files-found: error
 
+  packages:
+    name: Build and inspect deb/rpm
+    needs: [test, bpf]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: packages
+      - uses: actions/download-artifact@v7
+        with:
+          name: blackbox-userspace
+          path: target/release
+      - uses: actions/download-artifact@v7
+        with:
+          name: blackbox-bpf-object
+          path: target/vm
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+          cargo install --locked cargo-deb cargo-generate-rpm
+      - name: Build packages
+        run: |
+          # Artifacts lose the executable bit.
+          chmod 755 target/release/blackbox target/release/blackboxd
+          scripts/package.sh target/vm/blackbox-bpf
+      - name: Inspect packages
+        env:
+          REQUIRE_RPM: '1'
+        run: scripts/ci/check-packages.sh target/package
+
   kernel:
     name: Load and trace on Linux ${{ matrix.kernel }}
     needs: [test, bpf]

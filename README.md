@@ -122,7 +122,21 @@ program; the systemd unit runs it as an unprivileged user with exactly those.
 
 ### Install a release
 
-Download the tarball for your architecture from
+On Debian/Ubuntu or Fedora/RHEL, install the `.deb` or `.rpm` from
+[Releases](https://github.com/Srujan-rai/Blackbox/releases) (x86_64, each
+with a `.sha256`). It sets up the binaries, BPF object, systemd unit,
+`blackbox` user and `/etc/blackbox/config.toml`, but does not start anything:
+
+```sh
+sudo apt install ./blackbox_<version>-1_amd64.deb   # or: sudo dnf install ./blackbox-<version>-1.x86_64.rpm
+sudo systemctl enable --now blackboxd
+```
+
+Debian/Ubuntu kernels may also need the sysctl snippet the package ships
+under `/usr/share/doc/blackbox/examples/`
+([details](docs/operations.md#install-from-a-package)).
+
+Otherwise download the tarball for your architecture from
 [Releases](https://github.com/Srujan-rai/Blackbox/releases) and check it
 against the attached `.sha256`:
 

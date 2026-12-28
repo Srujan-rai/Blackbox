@@ -78,6 +78,9 @@ jobs:
           RUSTUP_TOOLCHAIN: nightly
         run: ./crates/bpf/build.sh release
 
+      - name: Install packaging tools
+        run: cargo install --locked cargo-deb cargo-generate-rpm
+
       - name: Package release
         id: package
         env:
@@ -107,9 +110,28 @@ jobs:
           # Standalone copy of the BPF object, also attached to the release.
           install -m644 "$bpf_obj" dist/blackbox-bpf.o
 
+          # .deb and .rpm, versioned from the tag when it is plain X.Y.Z.
+          pkg_version="${version#v}"
+          if [[ "$pkg_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            export PACKAGE_VERSION="$pkg_version"
+          fi
+          scripts/package.sh "$bpf_obj"
+          deb="$(cd target/package && ls *.deb)"
+          rpm="$(cd target/package && ls *.rpm)"
+          cp "target/package/$deb" "target/package/$rpm" dist/
+          ( cd dist && sha256sum "$deb" > "$deb.sha256" && sha256sum "$rpm" > "$rpm.sha256" )
+
           echo "root=${root}" >> "$GITHUB_OUTPUT"
           echo "tarball=${root}.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "deb=${deb}" >> "$GITHUB_OUTPUT"
+          echo "rpm=${rpm}" >> "$GITHUB_OUTPUT"
           ls -l dist
+
+      - name: Inspect packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+          REQUIRE_RPM=1 scripts/ci/check-packages.sh target/package
 
       # Uploaded before the release step so a failure to publish still leaves
       # the built tarball downloadable from the workflow run.
@@ -120,6 +142,10 @@ jobs:
           path: |
             dist/${{ steps.package.outputs.tarball }}
             dist/${{ steps.package.outputs.tarball }}.sha256
+            dist/${{ steps.package.outputs.deb }}
+            dist/${{ steps.package.outputs.deb }}.sha256
+            dist/${{ steps.package.outputs.rpm }}
+            dist/${{ steps.package.outputs.rpm }}.sha256
             dist/blackbox-bpf.o
           if-no-files-found: error
           retention-days: 14
@@ -150,8 +176,18 @@ jobs:
             - `contrib/blackboxd.service`
             - `README.md`, `LICENSE`
 
+            `.deb` and `.rpm` packages install the same binaries to
+            `/usr/bin`, the object to `/usr/lib/blackbox/`, the systemd unit,
+            the `blackbox` system user and `/etc/blackbox/config.toml`. The
+            service is not enabled on install: `sudo systemctl enable --now
+            blackboxd`.
+
             Verify the download against the attached `.sha256` file.
           files: |
             dist/${{ steps.package.outputs.tarball }}
             dist/${{ steps.package.outputs.tarball }}.sha256
+            dist/${{ steps.package.outputs.deb }}
+            dist/${{ steps.package.outputs.deb }}.sha256
+            dist/${{ steps.package.outputs.rpm }}
+            dist/${{ steps.package.outputs.rpm }}.sha256
             dist/blackbox-bpf.o
