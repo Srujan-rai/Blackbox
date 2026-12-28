@@ -223,6 +223,8 @@ fn handle_client(
                     runq_measured: rt.runq_measured(),
                     cgroups: rt.config().bpf.records_cgroups(),
                     cmdlines: rt.config().bpf.cmdlines,
+                    stacks: rt.config().bpf.stacks,
+                    stacks_dropped: rt.stacks_dropped(),
                     cgroup_scope: (!rt.config().bpf.filter_cgroups.is_empty()).then(|| {
                         Box::new(blackbox_core::ipc::CgroupScope {
                             paths: rt.config().bpf.filter_cgroups.clone(),

@@ -70,6 +70,9 @@ longest scheduler delays
 - **Which service or container.** Set [`cgroups = true`](docs/configuration.md#cgroup-attribution)
   and the report ranks CPU time and run-queue waits by cgroup v2 path, or
   record only some services with `filter_cgroups`, restarts included.
+- **Blocked on what.** `stacks = true` records the kernel stack of every
+  task that blocks, and the report ranks blocked time by stack
+  (`io_schedule` under `filemap_fault`, `pipe_read`, `futex_wait`).
 - **Command lines, if you want them.** `cmdlines = true` keeps each exec's
   arguments (opt-in, since arguments can hold secrets).
 - **Dumps itself when it matters.** PSI triggers for CPU, memory and I/O with

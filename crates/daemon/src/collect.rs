@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox_core::event::{SchedSwitch, RUNQ_UNKNOWN};
+use blackbox_core::event::{KernelFrames, SchedSwitch, RUNQ_UNKNOWN};
 use blackbox_core::lifecycle::LifecycleEvent;
 use blackbox_core::oom;
 use blackbox_core::psi;
@@ -141,7 +141,8 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
     // machine-wide trace with them would claim a scope it was not given.
     let scoped = !cfg.filter_tgids.is_empty();
     let cgroups = cfg.records_cgroups();
-    let process = scoped || cgroups;
+    let stacks = cfg.stacks;
+    let process = scoped || cgroups || stacks;
     // Paths are resolved again while running: restarting a service removes
     // its cgroup and creates a new one with a new ID.
     let mut cgroup_ids = Vec::new();
@@ -163,7 +164,14 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         mut lifecycle,
         drops,
         runq,
-    } = match load_scoped(&object, filter_pids, &cfg.filter_tgids, mode, cfg.cmdlines) {
+    } = match load_scoped(
+        &object,
+        filter_pids,
+        &cfg.filter_tgids,
+        mode,
+        cfg.cmdlines,
+        stacks,
+    ) {
         Ok(loaded) => loaded,
         Err(err) => {
             let reason = describe_failure(&err, &object);
@@ -207,6 +215,9 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         );
     } else if cgroups {
         eprintln!("blackboxd: recording each task's cgroup at every switch");
+    }
+    if stacks {
+        eprintln!("blackboxd: recording the kernel stack of every task that blocks");
     }
     if cgroups && !crate::cgroupfs::v2_mounted() {
         eprintln!(
@@ -316,11 +327,16 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
             } else {
                 SchedSwitch::from_bytes(&item)
             };
+            let frames = if stacks {
+                SchedSwitch::kernel_stack(&item).unwrap_or_default()
+            } else {
+                KernelFrames::default()
+            };
             match switch {
                 // Without run-queue tracking those 4 bytes are undefined
                 // padding from an older object, not a measurement.
-                Some(event) if !runq => batch.push(event.with_runq(RUNQ_UNKNOWN)),
-                Some(event) => batch.push(event),
+                Some(event) if !runq => batch.push((event.with_runq(RUNQ_UNKNOWN), frames)),
+                Some(event) => batch.push((event, frames)),
                 None => {
                     malformed += 1;
                     if malformed == 1 {
@@ -397,8 +413,12 @@ pub fn run_collector(runtime: SharedRuntime, object: PathBuf) {
         collected += batch.len() as u64;
         lifecycle_collected += lifecycle_batch.len() as u64;
         let mut rt = lock_runtime(&runtime);
-        for event in batch.drain(..) {
-            rt.record_switch(event);
+        for (event, frames) in batch.drain(..) {
+            if frames.len == 0 {
+                rt.record_switch(event);
+            } else {
+                rt.record_switch_with_stack(event, frames.as_slice());
+            }
         }
         for event in lifecycle_batch.drain(..) {
             rt.lifecycle_mut().push(event);

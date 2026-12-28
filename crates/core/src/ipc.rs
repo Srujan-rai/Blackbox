@@ -70,6 +70,12 @@ pub struct StatusInfo {
     /// Whether exec events carry their arguments (`[bpf].cmdlines`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cmdlines: bool,
+    /// Whether blocking switch-outs carry kernel stacks (`[bpf].stacks`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stacks: bool,
+    /// Stacks not kept because the daemon's table was full of live ones.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub stacks_dropped: u64,
     /// `[bpf].filter_cgroups`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_scope: Option<Box<CgroupScope>>,
@@ -109,6 +115,10 @@ pub fn default_socket_path() -> &'static str {
     DEFAULT_SOCKET_PATHS[0]
 }
 
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +151,8 @@ mod tests {
                 runq_measured: false,
                 cgroups: false,
                 cmdlines: false,
+                stacks: false,
+                stacks_dropped: 0,
                 cgroup_scope: None,
             }
             .into(),

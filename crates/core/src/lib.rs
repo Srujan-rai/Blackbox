@@ -22,13 +22,14 @@ pub mod oom;
 pub mod perfetto;
 pub mod psi;
 pub mod report;
+pub mod stacks;
 pub mod tracefs;
 
 pub use config::Config;
 pub use dump::{Dump, DumpEvent, OverheadInfo, TriggerInfo, WindowInfo, SCHEMA_VERSION};
 pub use event::{
-    is_runnable_state, SchedSwitch, IDLE_PID, RUNQ_SATURATED, RUNQ_UNKNOWN, TASK_REPORT_MAX,
-    TASK_RUNNING,
+    is_runnable_state, KernelFrames, SchedSwitch, IDLE_PID, RUNQ_SATURATED, RUNQ_UNKNOWN,
+    TASK_REPORT_MAX, TASK_RUNNING,
 };
 pub use history::HistoryRing;
 pub use hostinfo::{collect, uptime_ns};

@@ -71,6 +71,11 @@ the dump must name the two live cgroups and the root, keep the removed one
 as an ID without a path, and stay schema 3 with no thread groups. The
 report and Perfetto must show the paths.
 
+The kernel stack test enables `stacks`, runs `sleep` and a `cat` blocked on
+an empty pipe, and requires `nanosleep` in the sleeper's stacks,
+`pipe_read` in the reader's, the stack table in the report, and no raw
+kernel address anywhere in the dump.
+
 The command-line test enables `cmdlines`, runs a short and a 300-byte
 command with a secret in the child's environment, and requires the exact
 argument list, a truncation flag on the long one, the arguments in the

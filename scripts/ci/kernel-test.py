@@ -273,8 +273,46 @@ def cmdlines():
     print("Command lines passed:", len(execs), "execs")
 
 
+def stacks():
+    # A task blocked in a known place must carry that place in its stack:
+    # nanosleep for `sleep`, pipe_read for `cat` on an empty pipe.
+    config = Path("/tmp/stacks.toml")
+    config.write_text("[bpf]\nstacks = true\n")
+    with recording("--config", config) as status:
+        assert "kernel stacks   recorded" in status, status
+        sleeper = subprocess.Popen(["/bin/busybox", "sleep", "0.3"])
+        reader = subprocess.Popen(["/bin/busybox", "cat"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.DEVNULL)
+        time.sleep(0.3)
+        reader.communicate(b"done")
+        sleeper.wait()
+        time.sleep(0.2)
+        path = "/tmp/stacks.json"
+        cli("dump", "-o", path)
+    text = Path(path).read_text()
+    dump = json.loads(text)
+    assert dump["stacks_recorded"] and dump["stacks"], "no stacks recorded"
+    assert "ffffffff" not in text, "raw kernel address in the dump"
+    stacks = {s["id"]: s["frames"] for s in dump["stacks"]}
+
+    def frames_of(pid):
+        return [stacks[e["prev_stack"]] for e in dump["events"]
+                if e["prev_pid"] == pid and e.get("prev_stack")]
+
+    for pid, needle in ((sleeper.pid, "nanosleep"), (reader.pid, "pipe_read")):
+        seen = frames_of(pid)
+        assert any(needle in f for frames in seen for f in frames), (needle, seen)
+    report = cli("report", path)
+    assert "blocked time by kernel stack" in report, report
+    assert "pipe_read" in report, report
+    section = report.split("blocked time by kernel stack")[1].split("\n\n\n")[0]
+    print("\n".join(section.splitlines()[:16]))
+    print("Kernel stacks passed:", len(stacks), "distinct stacks")
+
+
 smoke()
 if mode == "smoke":
+    stacks()
     cmdlines()
     process_scope()
     cgroup_attribution()

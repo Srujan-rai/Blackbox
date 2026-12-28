@@ -163,7 +163,10 @@ The BPF program emits 64-byte switch records for machine-wide and
 thread-filtered collection. The raw-tracepoint hooks used for process
 filtering and cgroup recording append two 32-bit TGIDs and two 64-bit
 cgroup IDs, for 88 bytes; an older object writes 72 bytes without the
-cgroup IDs. The collector accepts only the lengths for its active mode. In
+cgroup IDs. With `[bpf].stacks`, a blocking switch-out is a 288-byte record
+instead: the 88 bytes, `stack_bytes: u32`, 4 bytes of padding, and 24
+kernel return addresses. The collector accepts only the lengths for its
+active mode. In
 userspace each switch occupies 88 bytes, with the extra fields zero when
 not recorded. TGIDs are kept only under `filter_tgids`: a machine-wide
 recording with cgroups zeroes them, so its dump stays schema 3.
@@ -229,6 +232,16 @@ The same discipline applies to the second record, `Lifecycle`
   capped to 15 characters; a bogus offset yields an empty name, never a dropped
   event.
 - `sched_process_exit` — `comm` 8, `pid` 24, `prio` 28.
+- With `[bpf].stacks` (`STACKS_ON` map set to 1), the switch hook reserves
+  a 288-byte `StackSwitch` in `EVENTS` when the outgoing task blocked
+  (not preempted or yielding), copies the 88-byte switch into it, zeroes
+  the frames and fills them with `bpf_get_stack` (kernel stack of the
+  current task, which at `sched_switch` is still the outgoing one). The
+  record is reserved rather than built on the stack, which BPF limits to
+  512 bytes. The collector interns frames in `blackbox_core::stacks::StackTable`
+  under the runtime lock once per batch; when the table is full it frees
+  stacks no event in the window references, at most once per second.
+  Symbols come from `/proc/kallsyms` in `Capture::into_dump`, unlocked.
 - With `[bpf].cmdlines`, the exec hook writes a 320-byte `ExecArgs`
   record instead: the 64-byte `Lifecycle`, `args_len` and `truncated` as
   `u32`, then 248 bytes of NUL-separated arguments copied with

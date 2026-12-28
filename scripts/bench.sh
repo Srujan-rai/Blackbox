@@ -26,6 +26,8 @@
 #   FILTER_PIDS  comma-separated pids; exercises the [bpf] filter_pids knob
 #                (e.g. FILTER_PIDS=999999 to prove a filtered daemon is idle)
 #   CGROUPS=1    record cgroups ([bpf] cgroups = true); not with FILTER_PIDS
+#   STACKS=1     record kernel stacks of blocking tasks ([bpf] stacks = true);
+#                not with FILTER_PIDS; combines with CGROUPS=1
 #   KEEP      where to copy the traced dump (default: ./blackbox-bench-traced.json)
 set -euo pipefail
 
@@ -133,8 +135,10 @@ EOF
 if [ -n "${FILTER_PIDS:-}" ]; then
   filter_array=$(echo "$FILTER_PIDS" | tr -d '[:space:]' | sed 's/,/, /g')
   printf '[bpf]\nfilter_pids = [%s]\n' "$filter_array" >> "$WORK/config.toml"
-elif [ "${CGROUPS:-0}" = 1 ]; then
-  printf '[bpf]\ncgroups = true\n' >> "$WORK/config.toml"
+elif [ "${CGROUPS:-0}" = 1 ] || [ "${STACKS:-0}" = 1 ]; then
+  printf '[bpf]\n' >> "$WORK/config.toml"
+  if [ "${CGROUPS:-0}" = 1 ]; then printf 'cgroups = true\n' >> "$WORK/config.toml"; fi
+  if [ "${STACKS:-0}" = 1 ]; then printf 'stacks = true\n' >> "$WORK/config.toml"; fi
 fi
 
 "${DAEMON_CMD[@]}" --config "$WORK/config.toml" >"$WORK/daemon.log" 2>&1 &
@@ -159,6 +163,9 @@ if [ -n "${FILTER_PIDS:-}" ]; then
 fi
 if [ "${CGROUPS:-0}" = 1 ]; then
   grep -q "cgroups         recorded" <<<"$status" || die "cgroup recording was not applied"
+fi
+if [ "${STACKS:-0}" = 1 ]; then
+  grep -q "kernel stacks   recorded" <<<"$status" || die "stack recording was not applied"
 fi
 echo "daemon attached (pid $DAEMON_PID)"
 

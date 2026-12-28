@@ -471,7 +471,18 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
     }
     let mut totals: HashMap<(u32, u32), Blocked> = HashMap::new();
     let mut runnable = Vec::new();
-    for (gap, state) in dump.gaps_with_state() {
+    // stack id -> (blocked ns, gaps, ns per task)
+    let mut by_stack: ByStack = HashMap::new();
+    for (gap, previous) in dump.gaps_with_state() {
+        let state = previous.map(|e| e.prev_state);
+        if let Some(stack) = previous.map(|e| e.prev_stack).filter(|&s| s != 0) {
+            if !gap.runnable {
+                let row = by_stack.entry(stack).or_default();
+                row.0 += gap.duration_ns();
+                row.1 += 1;
+                *row.2.entry((gap.tgid, gap.pid, gap.comm)).or_default() += gap.duration_ns();
+            }
+        }
         if gap.runnable {
             runnable.push(gap);
         } else {
@@ -535,6 +546,56 @@ fn gap_tables(out: &mut String, dump: &Dump, opts: ReportOptions) {
             ));
         }
         out.push('\n');
+    }
+    out.push('\n');
+    if dump.stacks_recorded {
+        stack_table(out, dump, by_stack, opts);
+    }
+}
+
+/// Per kernel stack: blocked ns, sleeps, and blocked ns per (tgid, pid, comm).
+type ByStack<'a> = HashMap<u32, (u64, u64, HashMap<(u32, u32, &'a str), u64>)>;
+
+/// Kernel frames shown per stack, after the scheduler's own.
+const STACK_FRAMES_SHOWN: usize = 6;
+
+fn stack_table(out: &mut String, dump: &Dump, by_stack: ByStack, opts: ReportOptions) {
+    rule(out, "blocked time by kernel stack");
+    out.push_str("  where in the kernel tasks went to sleep, innermost frame first\n\n");
+    let mut rows: Vec<_> = by_stack.into_iter().collect();
+    rows.sort_unstable_by_key(|(id, (ns, _, _))| (Reverse(*ns), *id));
+    if rows.is_empty() {
+        out.push_str("  none recorded\n\n");
+        return;
+    }
+    for (id, (ns, count, tasks)) in rows.into_iter().take(opts.top) {
+        let mut tasks: Vec<_> = tasks.into_iter().collect();
+        tasks.sort_unstable_by_key(|((tgid, pid, _), ns)| (Reverse(*ns), *tgid, *pid));
+        let ((tgid, pid, comm), _) = tasks[0];
+        let others = match tasks.len() - 1 {
+            0 => String::new(),
+            1 => " and 1 other task".into(),
+            n => format!(" and {n} other tasks"),
+        };
+        out.push_str(&format!(
+            "  {:>10}  {count} sleep{}, mostly {} {}{others}\n",
+            fmt_dur(ns),
+            if count == 1 { "" } else { "s" },
+            task_label(tgid, pid).trim_end(),
+            printable(comm),
+        ));
+        let frames = dump.stack(id).unwrap_or_default();
+        let shown: Vec<_> = frames
+            .iter()
+            .skip_while(|f| crate::stacks::is_scheduler_frame(f))
+            .take(STACK_FRAMES_SHOWN)
+            .collect();
+        if shown.is_empty() {
+            out.push_str("              (no symbols: kernel addresses were hidden)\n");
+        }
+        for f in shown {
+            out.push_str(&format!("              {}\n", printable(f)));
+        }
     }
     out.push('\n');
 }
@@ -715,6 +776,7 @@ mod tests {
             next_tgid: 0,
             prev_cgroup: 0,
             next_cgroup: 0,
+            prev_stack: 0,
         }
     }
 
@@ -1259,6 +1321,60 @@ mod tests {
         assert!(fmt_wait(cap).starts_with(">="));
         assert!(!fmt_wait(cap - 1).starts_with(">="));
         assert!(!fmt_wait(1_000).starts_with(">="));
+    }
+
+    #[test]
+    fn blocked_time_is_grouped_by_kernel_stack() {
+        let sleep = |ts, prev, stack| DumpEvent {
+            prev_stack: stack,
+            ..ev(ts, 0, prev, 0, 1)
+        };
+        let mut d = dump(
+            vec![
+                sleep(NS, 2, 1),
+                ev(4 * NS, 0, 0, 2, 0), // pid 2 blocked 3s in stack 1
+                sleep(5 * NS, 3, 1),
+                ev(6 * NS, 0, 0, 3, 0), // pid 3 blocked 1s in stack 1
+                sleep(6 * NS, 4, 2),
+                ev(8 * NS, 0, 0, 4, 0), // pid 4 blocked 2s in stack 2
+            ],
+            10 * NS,
+        );
+        d.stacks_recorded = true;
+        d.stacks = vec![
+            crate::dump::KernelStack {
+                id: 1,
+                frames: [
+                    "__schedule+0x1",
+                    "schedule+0x2",
+                    "pipe_read+0x10",
+                    "vfs_read+0x5",
+                ]
+                .map(String::from)
+                .to_vec(),
+            },
+            crate::dump::KernelStack {
+                id: 2,
+                frames: vec!["__schedule+0x1".into(), "?".into()],
+            },
+        ];
+        d.validate().unwrap();
+        let r = render_report(&d);
+        let table = section(&r, "blocked time by kernel stack", "process lifecycle");
+        let first = table.find("4.00s  2 sleeps, mostly pid 2 task2 and 1 other task");
+        let second = table.find("2.00s  1 sleep, mostly pid 4 task4");
+        assert!(
+            first.is_some() && second.is_some() && first < second,
+            "{table}"
+        );
+        assert!(
+            table.contains("pipe_read+0x10\n              vfs_read+0x5"),
+            "{table}"
+        );
+        assert!(!table.contains("__schedule"), "{table}");
+        assert!(table.contains("(no symbols"), "{table}");
+        // Without stacks the section is absent.
+        assert!(!render_report(&dump(vec![], NS)).contains("kernel stack"));
     }
 
     #[test]

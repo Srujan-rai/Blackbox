@@ -44,6 +44,17 @@ existing field, and a reader that ignores them still computes correct
 totals. A dump without `cgroups_recorded` must not carry cgroup IDs or
 names.
 
+## Kernel stacks
+
+Dumps recorded with `[bpf].stacks` set `stacks_recorded: true`. A switch
+whose outgoing task blocked may carry `prev_stack`, an ID into `stacks`
+(omitted when 0: preempted, not captured, or the daemon's table was
+full). `stacks` lists every referenced stack, sorted by ID, as
+`{ "id": 3, "frames": ["__schedule+0x2f3", "schedule+0x27", "pipe_read+0x31c", ...] }`,
+innermost frame first. A frame with no symbol is `?`; raw addresses are
+never written. No schema bump: older readers ignore the fields. A dump
+without `stacks_recorded` must not carry stack IDs or stacks.
+
 ## cgroup-scoped traces
 
 Schema 5 adds a nonempty `filter_cgroups` array, the configured paths, and

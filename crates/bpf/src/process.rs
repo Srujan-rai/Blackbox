@@ -4,7 +4,7 @@
 
 use super::*;
 use aya_ebpf::helpers::bpf_probe_read_kernel;
-use aya_ebpf::helpers::gen::{bpf_get_current_task, bpf_probe_read_user};
+use aya_ebpf::helpers::gen::{bpf_get_current_task, bpf_get_stack, bpf_probe_read_user};
 use aya_ebpf::macros::raw_tracepoint;
 use aya_ebpf::maps::HashMap;
 use aya_ebpf::programs::RawTracePointContext;
@@ -50,6 +50,56 @@ struct ProcessSwitch {
 
 // Mirrors blackbox_core::event::SchedSwitch, cgroup IDs included.
 const _: () = assert!(core::mem::size_of::<ProcessSwitch>() == 88);
+
+/// Set to 1 by the daemon for `[bpf].stacks`: a blocking switch-out then
+/// carries the outgoing task's kernel stack.
+#[map]
+static STACKS_ON: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Kernel frames per blocking switch-out. Mirrors
+/// blackbox_core::event::STACK_DEPTH.
+const STACK_DEPTH: usize = 24;
+
+#[repr(C)]
+struct StackSwitch {
+    switch: ProcessSwitch,
+    /// Bytes of `frames` filled by `bpf_get_stack`; 0 when it failed.
+    stack_bytes: u32,
+    _pad: u32,
+    frames: [u64; STACK_DEPTH],
+}
+
+// Mirrors blackbox_core::event::STACK_RECORD_SIZE.
+const _: () = assert!(core::mem::size_of::<StackSwitch>() == 288);
+
+/// Publish `record` with the current task's kernel stack. At sched_switch
+/// the current task is still the outgoing one. The record is reserved in
+/// the ring: 288 bytes would not fit the 512-byte BPF stack with the rest.
+#[inline(always)]
+fn emit_with_stack(ctx: &RawTracePointContext, record: &ProcessSwitch) {
+    let Some(mut entry) = EVENTS.reserve::<StackSwitch>(0) else {
+        count_drop(DROP_SLOT_SCHED);
+        return;
+    };
+    let out = entry.as_mut_ptr();
+    unsafe {
+        core::ptr::copy_nonoverlapping(record, &mut (*out).switch, 1);
+        (*out)._pad = 0;
+        let frames = (*out).frames.as_mut_ptr();
+        // Ring memory is not zeroed; unused frames must not leak old bytes.
+        for i in 0..STACK_DEPTH {
+            frames.add(i).write(0);
+        }
+        let n = bpf_get_stack(
+            ctx.as_ptr(),
+            frames.cast(),
+            (STACK_DEPTH * 8) as u32,
+            0, // kernel stack
+        );
+        (*out).stack_bytes = if n > 0 { n as u32 } else { 0 };
+    }
+    entry.submit(0);
+}
 
 /// A task's cgroup: its kernfs node and ID. The ID is the same value
 /// `bpf_get_current_cgroup_id` returns for the current task, and the inode
@@ -296,7 +346,10 @@ fn switch(ctx: &RawTracePointContext, state: Option<u32>) -> Option<()> {
         prev_cgroup,
         next_cgroup,
     };
-    if EVENTS.output(&record, 0).is_err() {
+    // Blocked (not preempted or yielding): record where it went to sleep.
+    if keep_prev && !still_runnable(prev_state) && STACKS_ON.get(0) == Some(&1) {
+        emit_with_stack(ctx, &record);
+    } else if EVENTS.output(&record, 0).is_err() {
         count_drop(DROP_SLOT_SCHED);
     }
     Some(())

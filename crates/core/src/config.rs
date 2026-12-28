@@ -76,6 +76,11 @@ pub struct BpfConfig {
     /// default: command lines can carry passwords or tokens, and dumps keep
     /// them. Works with every filter.
     pub cmdlines: bool,
+    /// Record the kernel stack of every task that blocks, so reports can say
+    /// where it slept (disk, lock, pipe, futex). Off by default: it costs a
+    /// stack walk per blocking switch. Works machine-wide, with
+    /// `filter_tgids` or with `filter_cgroups`, not with `filter_pids`.
+    pub stacks: bool,
 }
 
 impl BpfConfig {
@@ -548,6 +553,13 @@ impl Config {
             }
         }
         // Cgroup recording uses the process hooks, which filter by process.
+        if self.bpf.stacks && !self.bpf.filter_pids.is_empty() {
+            return Err(ConfigError::Invalid(
+                "bpf.stacks works machine-wide, with bpf.filter_tgids or with \
+                 bpf.filter_cgroups, not with bpf.filter_pids"
+                    .into(),
+            ));
+        }
         if self.bpf.cgroups && !self.bpf.filter_pids.is_empty() {
             return Err(ConfigError::Invalid(
                 "bpf.cgroups works machine-wide or with bpf.filter_tgids, not with \
@@ -854,6 +866,15 @@ mod tests {
     #[test]
     fn cgroups_are_off_by_default_and_exclude_thread_filters() {
         assert!(!Config::default().bpf.cgroups);
+        assert!(!Config::default().bpf.stacks, "stacks are opt-in");
+        assert!(Config::from_toml("[bpf]\nstacks = true")
+            .unwrap()
+            .validate()
+            .is_ok());
+        let c = Config::from_toml("[bpf]\nstacks = true\nfilter_tgids = [4]").unwrap();
+        assert!(c.validate().is_ok());
+        let c = Config::from_toml("[bpf]\nstacks = true\nfilter_pids = [4]").unwrap();
+        assert!(c.validate().is_err());
         assert!(!Config::default().bpf.cmdlines, "command lines are opt-in");
         let c = Config::from_toml("[bpf]\ncmdlines = true\nfilter_pids = [3]").unwrap();
         assert!(c.validate().is_ok() && c.bpf.cmdlines);

@@ -87,13 +87,38 @@ pub struct SchedSwitch {
     /// 0 when not recorded.
     pub prev_cgroup: u64,
     pub next_cgroup: u64,
+    /// Interned kernel stack of the outgoing task when it blocked, from
+    /// `[bpf].stacks`; an index into the daemon's stack table, not a wire
+    /// field. 0 when none was captured.
+    pub prev_stack: u32,
 }
+
+/// Kernel frames captured per blocking switch-out with `[bpf].stacks`.
+pub const STACK_DEPTH: usize = 24;
+
+/// Up to [`STACK_DEPTH`] kernel return addresses, innermost first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelFrames {
+    pub frames: [u64; STACK_DEPTH],
+    pub len: usize,
+}
+
+impl KernelFrames {
+    pub fn as_slice(&self) -> &[u64] {
+        &self.frames[..self.len]
+    }
+}
+
+/// A process record followed by `stack_bytes: u32`, padding, and
+/// [`STACK_DEPTH`] kernel return addresses, as written by `bpf_get_stack`.
+pub const STACK_RECORD_SIZE: usize = 88 + 8 + 8 * STACK_DEPTH;
 
 const BASIC_SIZE: usize = offset_of!(SchedSwitch, prev_tgid);
 /// The process record without cgroup IDs, as written by objects before them.
 const PROCESS_SIZE: usize = offset_of!(SchedSwitch, prev_cgroup);
-const _: () =
-    assert!(BASIC_SIZE == 64 && PROCESS_SIZE == 72 && std::mem::size_of::<SchedSwitch>() == 88);
+/// The process record with cgroup IDs: the last wire field ends here.
+const CGROUP_SIZE: usize = offset_of!(SchedSwitch, prev_stack);
+const _: () = assert!(BASIC_SIZE == 64 && PROCESS_SIZE == 72 && CGROUP_SIZE == 88);
 
 impl SchedSwitch {
     /// Build an event from raw parts. Used by tests and by the replay path.
@@ -119,7 +144,32 @@ impl SchedSwitch {
             next_tgid: 0,
             prev_cgroup: 0,
             next_cgroup: 0,
+            prev_stack: 0,
         }
+    }
+
+    pub fn with_stack(mut self, stack: u32) -> Self {
+        self.prev_stack = stack;
+        self
+    }
+
+    /// The kernel return addresses carried by a stack record, innermost
+    /// first, or `None` for any other record. Fixed-size, so the collector
+    /// does not allocate per event.
+    pub fn kernel_stack(bytes: &[u8]) -> Option<KernelFrames> {
+        if bytes.len() != STACK_RECORD_SIZE {
+            return None;
+        }
+        let len = u32::from_ne_bytes(field(bytes, CGROUP_SIZE)?) as usize;
+        let mut out = KernelFrames {
+            len: (len / 8).min(STACK_DEPTH),
+            ..Default::default()
+        };
+        let start = CGROUP_SIZE + 8;
+        for i in 0..out.len {
+            out.frames[i] = u64::from_ne_bytes(field(bytes, start + 8 * i)?);
+        }
+        Some(out)
     }
 
     pub fn with_cgroups(mut self, prev: u64, next: u64) -> Self {
@@ -135,11 +185,14 @@ impl SchedSwitch {
     }
 
     /// Decode only the extended wire layouts written by the process hooks:
-    /// 72 bytes with thread groups, or 88 bytes with cgroup IDs as well.
+    /// 72 bytes with thread groups, 88 with cgroup IDs as well, or a stack
+    /// record whose first 88 bytes are that (see [`Self::kernel_stack`]).
     pub fn from_process_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != PROCESS_SIZE && bytes.len() != std::mem::size_of::<Self>() {
-            return None;
-        }
+        let bytes = match bytes.len() {
+            PROCESS_SIZE | CGROUP_SIZE => bytes,
+            STACK_RECORD_SIZE => &bytes[..CGROUP_SIZE],
+            _ => return None,
+        };
         let event = Self::from_bytes(&bytes[..BASIC_SIZE])?.with_tgids(
             u32::from_ne_bytes(field(bytes, offset_of!(Self, prev_tgid))?),
             u32::from_ne_bytes(field(bytes, offset_of!(Self, next_tgid))?),
@@ -200,6 +253,7 @@ impl SchedSwitch {
             next_tgid: 0,
             prev_cgroup: 0,
             next_cgroup: 0,
+            prev_stack: 0,
         })
     }
 
@@ -279,7 +333,8 @@ mod tests {
         // so it is an error to change it without bumping SCHEMA_VERSION.
         assert_eq!(BASIC_SIZE, 64);
         assert_eq!(PROCESS_SIZE, 72);
-        assert_eq!(std::mem::size_of::<SchedSwitch>(), 88);
+        assert_eq!(CGROUP_SIZE, 88);
+        assert_eq!(STACK_RECORD_SIZE, 288);
     }
 
     #[test]
@@ -386,6 +441,32 @@ mod tests {
         );
         assert_eq!(offset_of!(SchedSwitch, prev_cgroup), 72);
         assert_eq!(offset_of!(SchedSwitch, next_cgroup), 80);
+    }
+
+    #[test]
+    fn stack_records_decode_the_switch_and_its_frames() {
+        let event = SchedSwitch::new(1, 2, 3, 4, 1, b"worker", b"next")
+            .with_tgids(5, 6)
+            .with_cgroups(7, 8);
+        let mut bytes = wire_bytes(&event).to_vec();
+        bytes.extend(5u32.to_ne_bytes());
+        bytes.extend(6u32.to_ne_bytes());
+        bytes.extend(7u64.to_ne_bytes());
+        bytes.extend(8u64.to_ne_bytes());
+        assert_eq!(SchedSwitch::kernel_stack(&bytes), None);
+        bytes.extend(24u32.to_ne_bytes()); // three frames
+        bytes.extend(0u32.to_ne_bytes());
+        for frame in 1..=STACK_DEPTH as u64 {
+            bytes.extend((0xffff_0000 + frame).to_ne_bytes());
+        }
+        assert_eq!(SchedSwitch::from_process_bytes(&bytes), Some(event));
+        assert_eq!(
+            SchedSwitch::kernel_stack(&bytes).unwrap().as_slice(),
+            [0xffff_0001, 0xffff_0002, 0xffff_0003]
+        );
+        // A length past the buffer is clamped.
+        bytes[88..92].copy_from_slice(&9999u32.to_ne_bytes());
+        assert_eq!(SchedSwitch::kernel_stack(&bytes).unwrap().len, STACK_DEPTH);
     }
 
     #[test]
