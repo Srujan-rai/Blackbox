@@ -160,25 +160,35 @@ pub fn judge_ancestor(path: &Path, facts: FileFacts, owner: u32) -> Result<(), S
     Ok(())
 }
 
-/// Resolve `program` (symlinks followed) and check it and every directory
-/// above it. Returns the resolved path, which is what should be executed,
-/// so the file checked is the file run. Called at startup and again before
-/// every run, since the file can change in between.
+/// Check `program` and every directory above it. The path must already be
+/// canonical (no symlink anywhere in it, no `..`): a symlink in the
+/// configured path could be swapped between this check and the `execve`
+/// by whoever owns it, so only a path whose every component is checked
+/// here is accepted. Returns the path to execute. Called at startup and
+/// again before every run, since the file can change in between.
 pub fn check_program(program: &Path, owner: u32) -> Result<PathBuf, String> {
     if !program.is_absolute() {
         return Err(format!("{} is not an absolute path", program.display()));
     }
     let resolved = fs::canonicalize(program)
         .map_err(|e| format!("cannot resolve {}: {e}", program.display()))?;
-    let meta =
-        fs::metadata(&resolved).map_err(|e| format!("cannot stat {}: {e}", resolved.display()))?;
-    judge_program(&resolved, FileFacts::of(&meta), owner)?;
-    for ancestor in resolved.ancestors().skip(1) {
+    if resolved != program {
+        return Err(format!(
+            "{} is not a canonical path (it resolves to {}); name the file itself, \
+             with no symlink or .. in the path",
+            program.display(),
+            resolved.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(program)
+        .map_err(|e| format!("cannot stat {}: {e}", program.display()))?;
+    judge_program(program, FileFacts::of(&meta), owner)?;
+    for ancestor in program.ancestors().skip(1) {
         let meta = fs::symlink_metadata(ancestor)
             .map_err(|e| format!("cannot stat {}: {e}", ancestor.display()))?;
         judge_ancestor(ancestor, FileFacts::of(&meta), owner)?;
     }
-    Ok(resolved)
+    Ok(program.to_path_buf())
 }
 
 /// The command's whole environment: a fixed `PATH` and what the dump is.
@@ -273,6 +283,18 @@ impl HookStatus {
             command: cfg.command.clone(),
             timeout_ms: cfg.timeout_ms,
             ..Self::default()
+        }
+    }
+
+    /// What a caller who may not dump sees: the program and how many
+    /// arguments follow it (they may name hosts, keys or tokens), and not
+    /// which dump the last run was given.
+    pub fn redacted(&self) -> Self {
+        Self {
+            command: self.command.iter().take(1).cloned().collect(),
+            hidden_args: self.command.len().saturating_sub(1) as u64,
+            last_dump: None,
+            ..self.clone()
         }
     }
 
@@ -373,32 +395,42 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        dir
+        dir.canonicalize().unwrap()
     }
 
     #[test]
-    fn check_program_resolves_links_and_rechecks_the_file() {
+    fn check_program_wants_a_canonical_path_and_rechecks_the_file() {
         let dir = scratch("check");
         let owner = fs::metadata(&dir).unwrap().uid();
         let program = dir.join("ship");
         fs::write(&program, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let ancestors_ok = dir.ancestors().all(|a| {
+            let m = fs::symlink_metadata(a).unwrap();
+            judge_ancestor(a, FileFacts::of(&m), owner).is_ok()
+        });
+        if ancestors_ok {
+            assert_eq!(check_program(&program, owner).unwrap(), program);
+        }
+        // A symlink to the program, or to a directory above it, could be
+        // swapped after the check: refused even though the target is fine.
         let link = dir.join("link");
         std::os::unix::fs::symlink(&program, &link).unwrap();
-        let ancestors_ok = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .ancestors()
-            .all(|a| {
-                let m = fs::symlink_metadata(a).unwrap();
-                judge_ancestor(a, FileFacts::of(&m), owner).is_ok()
-            });
-        if ancestors_ok {
-            let resolved = check_program(&link, owner).unwrap();
-            assert_eq!(resolved, program.canonicalize().unwrap());
-        }
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o775)).unwrap();
         assert!(check_program(&link, owner)
+            .unwrap_err()
+            .contains("not a canonical path"));
+        let dir_link = dir.join("dirlink");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        assert!(check_program(&dir_link.join("ship"), owner)
+            .unwrap_err()
+            .contains("not a canonical path"));
+        let dotdot = dir.join("sub");
+        fs::create_dir(&dotdot).unwrap();
+        assert!(check_program(&dotdot.join("../ship"), owner)
+            .unwrap_err()
+            .contains("not a canonical path"));
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(check_program(&program, owner)
             .unwrap_err()
             .contains("writable"));
         assert!(check_program(&dir.join("missing"), owner).is_err());
@@ -442,6 +474,29 @@ mod tests {
         let mut bad = CappedOutput::default();
         bad.push(b"\xff\xfeok");
         assert_eq!(bad.render(), "\u{fffd}\u{fffd}ok");
+    }
+
+    #[test]
+    fn redacted_status_keeps_only_the_program_and_an_argument_count() {
+        let mut s = HookStatus::new(&cfg(&["/bin/ship", "--token", "s3cret"]));
+        s.note_finished(&Outcome::Exited(0), Path::new("/d/a.json"), 5);
+        let r = s.redacted();
+        assert_eq!(r.command, ["/bin/ship"]);
+        assert_eq!(r.hidden_args, 2);
+        assert_eq!(r.last_dump, None);
+        assert_eq!(
+            (r.runs, r.last_outcome.clone()),
+            (1, s.last_outcome.clone())
+        );
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(
+            !text.contains("s3cret") && !text.contains("a.json"),
+            "{text}"
+        );
+        assert_eq!(
+            HookStatus::new(&cfg(&["/bin/ship"])).redacted().hidden_args,
+            0
+        );
     }
 
     #[test]

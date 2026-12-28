@@ -158,7 +158,10 @@ root cron job, and keep the program as simple as the job allows.
   it.** It must be a regular executable file owned by root or the daemon's
   user and not writable by group or others, and every directory above it
   must be owned by root or the daemon's user and not writable by group or
-  others unless sticky. Symlinks are resolved and the target is executed.
+  others unless sticky. The configured path must be canonical (no symlink
+  in any component, no `..`), so every component that is checked is the one
+  executed; a symlink could be swapped by its owner between the check and
+  the `execve`.
   Checked at startup (a configuration error) and before every run (a
   refused run, logged and counted), so a file loosened later is not run.
   An interpreter named by a `#!` line is not checked: point it at a system
@@ -179,6 +182,12 @@ root cron job, and keep the program as simple as the job allows.
   setuid programs such as `sudo` do not gain privileges.
   [operations.md](operations.md#shipping-dumps-off-the-host) shows how to
   ship dumps without loosening it.
+- **Arguments stay private.** `blackbox status` shows the full command and
+  the last dump path only to root and the daemon's owner; other users see
+  the program and how many arguments follow it. The startup log names only
+  the program. Arguments can still be read from `/proc/<pid>/cmdline` while
+  the hook runs, like any process's, so pass secrets in a file the hook
+  reads, not on the command line.
 - The dump the hook receives is the `0600` file the daemon wrote, readable
   by the hook because it runs as the same user.
 

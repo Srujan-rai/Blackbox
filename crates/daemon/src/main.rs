@@ -361,7 +361,11 @@ fn handle_client(
                         })
                     }),
                     journal: rt.journal_status().cloned().map(Box::new),
-                    hook: rt.hook_status().cloned().map(Box::new),
+                    // Arguments can name hosts or carry tokens: only the
+                    // owner and root see them, and the last dump's path.
+                    hook: rt
+                        .hook_status()
+                        .map(|h| Box::new(hook_status_for(h, privileged))),
                 }
                 .into(),
             )
@@ -432,6 +436,19 @@ fn handle_client(
     stream.write_all(data.as_bytes())?;
     stream.write_all(b"\n")?;
     Ok(())
+}
+
+/// The hook's status as `privileged` (the daemon owner or root) may see it:
+/// everyone else gets the program and an argument count only.
+fn hook_status_for(
+    status: &blackbox_core::ipc::HookStatus,
+    privileged: bool,
+) -> blackbox_core::ipc::HookStatus {
+    if privileged {
+        status.clone()
+    } else {
+        status.redacted()
+    }
 }
 
 /// Is an explicit `dump -o PATH` acceptable from this caller?
@@ -667,9 +684,12 @@ fn main() -> anyhow::Result<()> {
         Err(why) => eprintln!("blackboxd: {why}"),
     }
     if config.hook.enabled() {
+        // The program only: arguments may carry secrets, and logs travel.
         eprintln!(
-            "blackboxd: after each dump running {:?} (timeout {} ms)",
-            config.hook.command, config.hook.timeout_ms
+            "blackboxd: after each dump running {} with {} argument(s) (timeout {} ms)",
+            config.hook.command[0].escape_debug(),
+            config.hook.command.len() - 1,
+            config.hook.timeout_ms
         );
     }
 
@@ -893,6 +913,24 @@ mod tests {
         b.write_all(b"{\"type\"").unwrap();
         drop(b);
         assert_eq!(read_request(&a, 64, far()), Err(ReadError::Closed));
+    }
+
+    #[test]
+    fn only_the_owner_and_root_see_the_hook_arguments() {
+        let cfg = blackbox_core::hook::HookConfig {
+            command: vec!["/bin/ship".into(), "--key".into(), "s3cret".into()],
+            ..Default::default()
+        };
+        let mut status = blackbox_core::ipc::HookStatus::new(&cfg);
+        status.last_dump = Some("/d/a.json".into());
+        let full = hook_status_for(&status, true);
+        assert_eq!(full, status);
+        let other = hook_status_for(&status, false);
+        assert_eq!(
+            (other.command.as_slice(), other.hidden_args),
+            (&["/bin/ship".to_string()][..], 2)
+        );
+        assert_eq!(other.last_dump, None);
     }
 
     #[test]

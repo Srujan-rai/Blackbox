@@ -366,7 +366,9 @@ timeout_ms = 30000
 - The program file must be a regular, executable file owned by root or by
   the daemon's user and not writable by group or others, and so must every
   directory above it (sticky ones like `/tmp` excepted from the writability
-  rule). Symlinks are resolved first and the target is what runs. This is
+  rule). The path must be canonical, naming the file itself: a symlink
+  anywhere in it (`/bin/sh` on a merged-`/usr` system) or a `..` is refused,
+  since a link could be swapped after the check. This is
   checked at startup, where a failure is a configuration error, and again
   before every run, where a failure is counted and logged.
 - The environment is exactly `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
@@ -383,7 +385,9 @@ timeout_ms = 30000
   have it hand the path to something else, if dumps can come in bursts.
 - A failing, refused or killed hook never affects the daemon or the dump.
   `blackbox status` shows the command, runs, failures, skips and how the
-  last run ended. When the daemon stops, a running hook is killed.
+  last run ended. Other local users see only the program and an argument
+  count, not the arguments or dump paths, and the startup log names only
+  the program. When the daemon stops, a running hook is killed.
 - It runs with the daemon's user and, under the systemd unit, inside its
   sandbox, but without its capabilities: see
   [security.md](security.md#post-dump-hook). For an example that copies dumps

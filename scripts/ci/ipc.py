@@ -187,5 +187,5 @@ if __name__ == "__main__":
     if os.geteuid() == 0:
         raise SystemExit("run as an unprivileged user")
     with tempfile.TemporaryDirectory() as directory:
-        exercise(Path(directory))
+        exercise(Path(directory).resolve())
     print("Unprivileged IPC test passed")

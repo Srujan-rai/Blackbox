@@ -101,7 +101,12 @@ pub struct StatusInfo {
 /// The post-dump hook's configuration and what its runs did.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HookStatus {
+    /// The full argv for the daemon's owner and root; only the program for
+    /// anyone else (see `hidden_args`).
     pub command: Vec<String>,
+    /// Arguments left out of `command` for a caller who may not dump.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub hidden_args: u64,
     pub timeout_ms: u64,
     /// Runs finished, successful or not (refusals and spawn errors too).
     #[serde(default)]

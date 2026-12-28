@@ -385,7 +385,15 @@ fn print_hook(info: &StatusInfo) {
     // escaped all the same, like everything printed to a terminal here.
     let command: Vec<_> = h.command.iter().map(|a| printable(a)).collect();
     println!();
-    println!("post-dump hook    {}", command.join(" "));
+    if h.hidden_args > 0 {
+        println!(
+            "post-dump hook    {} ({} argument(s) shown only to the daemon owner and root)",
+            command.join(" "),
+            h.hidden_args
+        );
+    } else {
+        println!("post-dump hook    {}", command.join(" "));
+    }
     println!("  timeout         {} ms", h.timeout_ms);
     println!(
         "  runs            {} ({} failed, {} skipped while busy){}",
